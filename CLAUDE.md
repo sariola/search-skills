@@ -6,9 +6,10 @@ TypeScript MCP servers, one offline test suite.
 ## Layout
 
 - `exa/`, `brave/` — Python packages. Public API in `src/<name>/__init__.py`;
-  `src/<name>/_async.py` is the shared async-compat layer (byte-identical across
-  both packages — never edit one without the other; verify with `cmp`).
-- `mcp/exa/`, `mcp/brave/` — TypeScript MCP servers. Source `index.ts`,
+  `_async.py` and `_http_utils.py` are mirrored byte-for-byte in both packages.
+  Keep both copies in sync. The offline suite checks them.
+- `mcp/exa/`, `mcp/brave/` — TypeScript MCP servers. Keep both `transport.ts`
+  files byte-identical. Each package has its own `index.ts` entry point,
   built to `build/index.js`. `smoke.mjs` (surface + a few live calls),
   `probe.mjs` (full-surface live exercise, self-cleaning), and
   `strict_framing.mjs` (in-repo, CWD-independent JSON-RPC framing check).
@@ -43,10 +44,9 @@ PYTHONPATH="exa/src:brave/src" python3 -m unittest discover -s tests
 - **Error classification order matters.** Brave marks plan-gated errors
   (`code=OPTION_NOT_IN_PLAN`) with `meta.component="authentication"`; check the
   `code` before the component or plan-gate gets misclassified as `auth`.
-- **Exa beta headers:** `POST /agent/runs/{id}/stop` requires
-  `Exa-Beta: agent-max-effort-2026-07-27` (and only works on effort=max runs);
-  every `/batches*` endpoint requires `Exa-Beta: batches-2026-06-06`. Both are
-  sent automatically by the clients.
+- **Exa headers:** Batches still require `Exa-Beta: batches-2026-06-06`.
+  Agent stop uses a bodyless POST for high, xhigh and ultra. Ordinary
+  highlights do not require a beta header.
 - **Doc density: Linear style.** One sentence + inline `(default: X)`; no
   multi-paragraph enum tours in tool descriptions, docstrings, or SKILL.md.
 - **Python "async" is compatibility, not concurrency.** Public functions are

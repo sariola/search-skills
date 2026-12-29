@@ -8,6 +8,7 @@ two skills silently diverge in behaviour. These tests pin that mirror.
 """
 import hashlib
 import os
+from pathlib import Path
 import unittest
 
 import brave
@@ -26,6 +27,15 @@ _MIRROR_NAMES = [
 
 
 class MirrorFileInvariant(unittest.TestCase):
+    def test_mcp_transport_is_identical(self):
+        mcp = Path(_ROOT) / "mcp"
+        self.assertEqual((mcp / "exa/transport.ts").read_bytes(),
+                         (mcp / "brave/transport.ts").read_bytes())
+
+    def test_http_helpers_are_identical(self):
+        self.assertEqual(Path(_EXA_ASYNC).with_name("_http_utils.py").read_bytes(),
+                         Path(_BRAVE_ASYNC).with_name("_http_utils.py").read_bytes())
+
     def test_both_mirror_files_exist(self):
         self.assertTrue(os.path.isfile(_EXA_ASYNC), _EXA_ASYNC)
         self.assertTrue(os.path.isfile(_BRAVE_ASYNC), _BRAVE_ASYNC)

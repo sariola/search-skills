@@ -87,11 +87,12 @@ if (!snapRequired.includes("snapshotAsOf") || !nearRequired.includes("userLocati
   console.error("\nconvenience tools are missing a required field");
   process.exit(1);
 }
-if (!byName.exa_agent?.inputSchema?.properties?.maxDurationSeconds || !highlightProps.requestTimeout) {
-  console.error("\nexa_agent.maxDurationSeconds or exa_search.requestTimeout is missing");
+if (!byName.exa_agent?.inputSchema?.properties?.browse || !liteProps.includes("decisions") || !highlightProps.decisions ||
+    !byName.exa_agent?.inputSchema?.properties?.maxDurationSeconds || !highlightProps.requestTimeout) {
+  console.error("\nExpected Decisions, Browse, duration and timeout fields");
   process.exit(1);
 }
-console.log("convenience + budget + requestTimeout schema OK");
+console.log("Decisions + Browse + budget + requestTimeout schema OK");
 
 // 2. resources
 const res = await client.listResources();

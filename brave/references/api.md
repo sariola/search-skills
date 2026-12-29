@@ -6,11 +6,13 @@ Use the bundled `brave` directory with `uv run --with /path/to/brave python ...`
 Python 3.10+ and `httpx` are required. Credentials are sent in the
 `X-Subscription-Token` header to `https://api.search.brave.com`.
 
-The client checks `BRAVE_API_KEY` / `BRAVE_SEARCH_API_KEY`, then dotenv locations
-including `~/.prime/agent/.env`, `~/.prime/.env`, `~/.config/prime/env`,
-`$PRIME_DOTENV`, cwd `.env`, and its Prime key-store fallback. Prefer explicit
-environment configuration. The external Prime launcher is not bundled; import
-`brave` and use `run` or `search` directly.
+The Python client checks `BRAVE_SEARCH_API_KEY`, then `BRAVE_API_KEY` in the
+current environment. Next it checks named assignments in `$PRIME_DOTENV`,
+dedicated files such as `~/.prime/agent/keys/brave.key` and `~/.brave.env`,
+then shared files including `~/.prime/agent/.env` and `~/.env`. Shared files
+require a matching variable name. Only a dedicated file accepts a bare token.
+Each lookup reads the current values without caching or exporting them.
+Do not print keys or dump credential files.
 
 ## Search options
 
@@ -86,11 +88,13 @@ sitelinks and page links; use small explicit bounds when that traversal is neede
 
 ## Errors and capabilities
 
-`BraveError.category` distinguishes `auth`, `param`, `rate_limit`, `http`,
+`BraveError.category` distinguishes `auth`, `plan`, `param`, `rate_limit`, `http`,
 `network`, and `timeout`; inspect `details` for structured diagnostics. An invalid
 token can be HTTP 422, so HTTP status alone does not distinguish auth from
-validation. The request layer retries transient failures and honors Retry-After;
-avoid layering unbounded retries on top. Correct auth/parameters or state the
+validation. For rate limits and transient failures, check
+`exc.retry_after_seconds`. If the provider requests more than eight seconds,
+the client returns the error immediately and leaves the wait to the caller.
+Correct the key or parameters, or state the
 plan limitation when the response is definitive.
 
 The `error` field in an error body is normally an object, but some upstream/CDN
@@ -99,7 +103,9 @@ non-dict `error` is treated as empty, so error mapping never crashes on an
 unexpected body shape and the HTTP status + top-level `message` still drive the
 category.
 
-Local mode can fall back to web search; inspect `fallback`. Stub helpers
+Local mode may use web search after a 404 or transient server failure.
+Inspect `fallback` to identify this case. Authentication, plan, parameter
+and quota errors stop the fallback. Stub helpers
 `related`, `trending_topics`, `trending_libs`, and `docker_aliases` return
 limitation notes rather than discovery data. Do not use them as working indexes.
 LLM Context, Answers, autosuggest, and other provider products may exist without

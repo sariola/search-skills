@@ -2,16 +2,22 @@
 
 ## Agent research
 
-Use `agent()` when the task needs a hosted multi-step synthesis. It creates a
-remote run and can cost more than search. `effort` is `minimal`, `low`,
-`medium`, `high`, `xhigh`, `ultra` (highest OpenAPI tier), or `auto` (default);
-set it proportionally to the question. `max` remains accepted because graceful
-stop applies only to `effort=max`. `max_cost_dollars` (1–100) caps spend on
-`auto` and `ultra` (omitted defaults are $5 and $20). `max_duration_seconds`
-(integer 300–10800) caps wall-clock time on `ultra` only; the run stops new
-work and returns `stopReason` `time_limit_reached`. `user_identifier` is an opaque 1–64 character
-id and does not change the run. `agent_chat(turns=N)` creates a run per turn,
-not a local chat loop.
+Use `agent()` for hosted research. Every submission creates a separate remote run.
+Use a positive `timeout` for the local wait. The default is 120 seconds, including
+the creation call. The remote run can continue after that deadline.
+
+- `browse=True` lets the agent use a browser for forms and dynamic pages. It is
+  off by default and requires `effort="auto"` or `"ultra"`. Browser charges appear
+  in `run.browse_cost` when reported and are already included in `run.cost`.
+- `max_cost_dollars` accepts a numeric USD cap from 1 to 100. Metered efforts
+  default to $5 for Auto and $20 for Ultra. On fixed efforts (`minimal`, `low`,
+  `medium`, `high`, `xhigh`), only contact enrichment draws on the remaining
+  budget after the fixed fee. `max_duration_seconds` sets a soft remote limit
+  from 300 to 10800 seconds on Ultra only.
+- `agent_chat(turns=N)` creates a run per turn. Supply an opaque
+  `user_identifier` of 1–64 characters when attribution is needed.
+
+See the [Browse guide](https://exa.ai/docs/agent/browse) for availability.
 
 ```python
 run = exa.agent("Compare the documented snapshot restore approaches of Firecracker and QEMU",
@@ -35,25 +41,16 @@ spend; provider omission does not prove a zero-cost overall run.
 those providers are needed and available. `agent_chat(..., schemas=[...])`
 can vary the requested schema by turn; inspect each turn's actual output.
 
-On timeout the remote run may still be running. Preserve the ID in the error
-and inspect it with `agent_get(id)` instead of resubmitting the same job.
-`agent_list(limit=..., cursor=...)`, `agent_events(id, limit=..., cursor=...)`,
-and `agent_trace(id)` help inspect runs.
+After creation, a polling error carries `run_id` and `last_status`. Use
+`agent_get(error.run_id)` to recover that job. If creation itself timed out,
+check `agent_list()` before deciding whether to submit another job.
 
-Stopping a run is a distinct choice from cancelling it: `agent_stop(run_id,
-reason=...)` tells the run to stop cleanly at the next safe checkpoint so
-partial work can be kept, whereas `agent_cancel(run_id)` aborts it (final status
-`cancelled`). Use `agent_stop` when the requested output is already satisfied or
-the budget is exhausted; use `agent_cancel` to abandon the run. Stop reasons are
-`schema_satisfied`, `budget_reached`, `stopped`, `error`, or `cancelled`
-(default `budget_reached`). Cancel or delete only runs within the user's
-requested scope; do not delete completed results merely as cleanup.
-
-Graceful stop is supported **only for effort=max runs** and requires the
-`Exa-Beta: agent-max-effort-2026-07-27` header (sent automatically by the client
-and by `exa_agent_stop`). For a lower-effort run the API returns 400
-(`ExaBadRequestError`) — use `agent_cancel` instead. If the run has already
-reached a terminal status, the existing run is returned unchanged.
+[Graceful stop](https://exa.ai/docs/reference/agent-api/stop-a-run) with
+`agent_stop(run_id)` retains partial results for `high`, `xhigh`, and `ultra`.
+Terminal runs return unchanged. The service supplies the stop reason. The
+legacy Python `reason` keyword is ignored for compatibility. Use
+`agent_cancel(run_id)` only to abandon work. `agent_events(id)` and
+`agent_trace(id)` help inspect progress.
 
 ## Batches
 

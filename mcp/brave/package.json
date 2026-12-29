@@ -1,6 +1,6 @@
 {
   "name": "brave-search-mcp-server",
-  "version": "1.0.0",
+  "version": "1.3.0",
   "description": "A Model Context Protocol server for the Brave Search API (api.search.brave.com).",
   "private": true,
   "type": "module",

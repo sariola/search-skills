@@ -214,16 +214,13 @@ class ExaDefectA1(unittest.TestCase):
             with self.assertRaises(exa.ExaAuthError):
                 exa._get_api_key()
 
-    def test_exa_23_get_api_key_rotation_invalidates_cache(self):
+    def test_exa_23_get_api_key_picks_up_rotation(self):
         # key rotation must be picked up without a process restart.
-        exa._API_KEY_CACHE.clear()
-        with patch.object(exa, "_seek_api_key", return_value="keyA"), \
-             patch.dict(os.environ, {"EXA_API_KEY": "keyA"}):
+        with patch.dict(os.environ, {"EXA_API_KEY": "keyA"}, clear=True):
             self.assertEqual(exa._get_api_key(), "keyA")
-        # rotate the env var -> cache must be invalidated
+        # A long-lived process must observe the next value.
         with patch.dict(os.environ, {"EXA_API_KEY": "keyB"}):
             self.assertEqual(exa._get_api_key(), "keyB")
-        exa._API_KEY_CACHE.clear()
 
     def test_search_cost_breakdown(self):
         # C5[26]: SearchResults cost + cost_breakdown shapes.
@@ -479,21 +476,16 @@ class BraveDefectA2(unittest.TestCase):
 
     def test_brave_key_missing_raises_brave_error(self):
         # key trio: no key -> BraveError(category=auth), not RuntimeError.
-        brave._API_KEY_CACHE.clear()
         with patch.object(brave, "_seek_api_key", return_value=""):
             with self.assertRaises(brave.BraveError) as cm:
                 brave._get_api_key()
         self.assertEqual(cm.exception.category, "auth")
-        brave._API_KEY_CACHE.clear()
 
-    def test_brave_key_rotation_invalidates(self):
-        brave._API_KEY_CACHE.clear()
-        with patch.object(brave, "_seek_api_key", return_value="ka"), \
-             patch.dict(os.environ, {"BRAVE_API_KEY": "ka"}):
+    def test_brave_key_rotation(self):
+        with patch.dict(os.environ, {"BRAVE_API_KEY": "ka"}, clear=True):
             self.assertEqual(brave._get_api_key(), "ka")
-        with patch.dict(os.environ, {"BRAVE_API_KEY": "kb"}):
+        with patch.dict(os.environ, {"BRAVE_API_KEY": "kb"}, clear=True):
             self.assertEqual(brave._get_api_key(), "kb")
-        brave._API_KEY_CACHE.clear()
 
 
 # ---------------------------------------------------------------------------

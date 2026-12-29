@@ -40,6 +40,7 @@ from an event loop; `await` alone does not provide concurrency.
 | Read a known source | `fetch(urls=[url], include_meta=True, max_characters=6000)` |
 | Broaden a strong seed | `find_similar(url, exclude_source_domain=True, ...)` |
 | Search several distinct facets | `deep_research([q1, q2], num_results=5)` |
+| Classify results or ask yes/no questions | `search(query, decisions=...)` → `.decisions["answers"]` |
 | Provider-generated answer with citations | `answer(question)` → `Answer` |
 | Multi-step hosted research | `agent(question, ...)`; read [jobs.md](references/jobs.md) |
 | Many sub-requests at once | `batch_create([...])` + `poll_batch(id)`; read [jobs.md](references/jobs.md) |
@@ -61,7 +62,9 @@ requests; `num_results` is per query, not a total budget.
    `lead` and `websets` search modes are company-page searches; they do not
    create persistent Websets. For mode constraints, read [usage.md](references/usage.md).
 3. Request highlights to triage, then fetch the strongest primary sources.
-   `highlights_dynamic=True` shares one excerpt budget across the set.
+   Use `with_highlights=True` for automatic allocation. Set a character cap only when needed.
+   For an interactive site, opt into `agent(..., browse=True)` with `auto` or `ultra`.
+   Inspect an unfinished job with `agent_get(error.run_id)` to avoid duplicate charges.
    `snapshot_as_of` reads a stored page. `search_lite`, `search_near`, and
    `fetch_snapshot` are the same calls with the type, location, or snapshot
    fixed. `RequestTimeout` and `CancelToken` / `RequestScope` bound or abort a
