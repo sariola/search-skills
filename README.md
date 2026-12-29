@@ -14,8 +14,11 @@ uv venv
 uv pip install --python .venv/bin/python -e ./exa -e ./brave
 ```
 
-Configure `EXA_API_KEY` and `BRAVE_API_KEY` (or `BRAVE_SEARCH_API_KEY`) in your
-environment. The clients also support existing Prime dotenv/key-store fallbacks.
+Configure `EXA_API_KEY` and `BRAVE_SEARCH_API_KEY` in your environment.
+Brave accepts `BRAVE_API_KEY` as a fallback. The Python clients check the
+current environment and supported key files on each lookup. Restart an MCP
+server after changing its launch environment. A literal `$VARIABLE` placeholder
+is never sent as a key.
 
 ```python
 import exa
@@ -89,10 +92,42 @@ image licensing/transparency filters, and place `radius`. Every tool errors
 with `isError: true` plus a machine-readable `category`, and enum/range args
 are validated client-side before the wire call.
 
+## Exa search and research
+
+Use `with_highlights=True` for automatic excerpt selection. Search can also
+return [Decisions](exa/references/usage.md#decisions), including probabilities
+and explicit refusals. [Hosted research](exa/references/jobs.md#agent-research)
+supports opt-in browsing on Auto and Ultra. If a wait expires, retrieve the
+original run by ID to avoid paying for duplicate work.
+
+## API change detection
+
+The [weekly workflow](.github/workflows/exa-contract.yml) compares Exa's
+public schema with [the reviewed baseline](scripts/exa-contract.json).
+It uses no API key and makes no search calls. A difference fails the check
+and prints a field-level diff. Review request validation, response parsing
+and tests before accepting upstream changes.
+
+```sh
+python3 scripts/check_exa_schema.py --live
+# Alternatively, check a downloaded OpenAPI file offline.
+python3 scripts/check_exa_schema.py --spec /path/to/openapi.json
+# After review, regenerate from that same file and inspect the diff.
+python3 scripts/check_exa_schema.py --spec /path/to/openapi.json --update
+git diff -- scripts/exa-contract.json
+```
+
 ## Validation
 
-```bash
+Build both servers to include all offline JSON-RPC tests. The suite uses a
+local replacement for fetch and dummy credentials. MCP tests are skipped if
+the corresponding build or runtime is absent.
+
+```sh
+(cd mcp/exa && bun install --frozen-lockfile && bun run typecheck && bun run build)
+(cd mcp/brave && bun install --frozen-lockfile && bun run typecheck && bun run build)
 uv run --with ./exa --with ./brave python -m unittest discover -s tests
+MCP_TEST_RUNTIME=bun python3 -m unittest tests.test_exa_mcp tests.test_mcp_errors
 ```
 
 The offline suite covers defect regressions, search contracts, return-shape

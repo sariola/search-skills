@@ -65,19 +65,26 @@ let
         echo ok > "$out/ok"
       '';
     };
+  exaServer = mcpCheck "exa";
+  braveServer = mcpCheck "brave";
 in
 {
   pythonTests = stdenv.mkDerivation {
     pname = "search-skills-python-tests";
     version = "0";
     src = clean ../.;
-    nativeBuildInputs = [ pythonEnv ];
+    nativeBuildInputs = [ pythonEnv nodejs_22 bun ];
     dontConfigure = true;
     buildPhase = ''
       runHook preBuild
+      # Exercise both built servers under Node and Bun with offline fixtures.
+      mkdir -p mcp/exa/build mcp/brave/build
+      cp ${exaServer}/index.js mcp/exa/build/index.js
+      cp ${braveServer}/index.js mcp/brave/build/index.js
       export PYTHONPATH="$PWD/exa/src:$PWD/brave/src"
       python3 -W error::DeprecationWarning -W error::ResourceWarning \
         -m unittest discover -s tests
+      MCP_TEST_RUNTIME=bun python3 -W error::ResourceWarning -m unittest tests.test_exa_mcp tests.test_mcp_errors
       runHook postBuild
     '';
     installPhase = ''
@@ -86,6 +93,6 @@ in
     '';
   };
 
-  mcpExa = mcpCheck "exa";
-  mcpBrave = mcpCheck "brave";
+  mcpExa = exaServer;
+  mcpBrave = braveServer;
 }

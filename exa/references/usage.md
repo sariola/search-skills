@@ -6,11 +6,13 @@ Install the bundled directory with `uv run --with /path/to/exa python ...` or
 install it into a virtual environment. Import `exa`; do not install a similarly
 named registry package as a substitute. Python 3.10+ and `httpx` are required.
 
-Key lookup checks `EXA_API_KEY`, then dotenv locations including
-`~/.prime/agent/.env`, `~/.prime/.env`, `~/.config/prime/env`, `$PRIME_DOTENV`, and
-cwd `.env`, then `~/.prime/agent/keys/exa.key`. A found key is exported into the
-process environment. Prefer explicit environment configuration; do not dump files
-or call private key helpers merely to check availability.
+The Python client checks `EXA_API_KEY` in the
+current environment. Next it checks named assignments in `$PRIME_DOTENV`,
+dedicated files such as `~/.prime/agent/keys/exa.key` and `~/.exa.env`,
+then shared files including `~/.prime/agent/.env` and `~/.env`. Shared files
+require a matching variable name. Only a dedicated file accepts a bare token.
+Each lookup reads the current values without caching or exporting them.
+Do not print keys or dump credential files.
 
 ## Modes and filters
 
@@ -39,7 +41,7 @@ as `deep`. Any other non-empty string is sent through. `semantic` is not an alia
 `lite` is cached-only: $4 per 1k requests for up to 10 results, plus $1 per 1k
 results above 10 ([changelog](https://exa.ai/docs/changelog)). `auto` is $7 per
 1k ([Exa 3.0](https://exa.ai/blog/exa-3)). It accepts `query`, `objective`,
-`user_identifier`, `category`, `num_results`, highlights, text, `snapshot_as_of`,
+`user_identifier`, `category`, `num_results`, `decisions`, highlights, text, `snapshot_as_of`,
 `user_location`, domain filters, published dates, `moderation`, and `compliance`
 ([OpenAPI](https://exa.ai/docs/exa-spec.yaml)). Freshness, summary, synthesis,
 and extra queries raise `ExaBadRequestError` locally. `search_lite(query, ...)` forces `lite` and rejects any other `search_type`. `search_near(query, user_location, ...)` requires a country code or `{latitude, longitude}`. `fetch_snapshot(urls, snapshot_as_of=...)` reads the stored page and never live-fetches.
@@ -52,6 +54,33 @@ and extra queries raise `ExaBadRequestError` locally. `search_lite(query, ...)` 
 
 Deprecated kwargs still send and raise `DeprecationWarning`: `start_crawl_date` / `end_crawl_date` (ignored), `text_include` / `text_exclude` (wire fields `includeText` / `excludeText`), `livecrawl` (use `max_age_hours`), `context`, search `subpages` / `subpage_target` (still valid on `fetch`), `extras_rich_links`, and `extras_code_blocks`. `use_autoprompt=True` sends autoprompt; `False` omits the field.
 
+## Decisions
+
+Pass `decisions` to `search`, `search_lite`, `search_near` or `run` to ask up to
+100 named questions about the results. The optional `decisionPrompt` applies
+to all questions. Use `output_schema` alongside Decisions for synthesis on Auto
+or Deep. HIPAA requests cannot use Decisions.
+
+```python
+questions = {
+    "supported": {"type": "noul", "instructions": "Does the library support Python 3.12?"},
+    "status": {"type": "choice", "instructions": "What is its release status?",
+               "criteria": {"stable": "A stable release", "preview": "An alpha or beta release"}},
+    "fit": {"type": "score", "instructions": "Rate the documentation.",
+            "criteria": ["Incomplete", "Complete", "Includes worked examples"]},
+}
+hits = exa.search_lite("httpx Python client docs", decisions={"questions": questions})
+for name, answer in (hits.decisions or {}).get("answers", {}).items():
+    if answer["type"] == "refusal":
+        print(name, "unanswered")
+    else:
+        print(name, answer)
+```
+
+Preserve probabilities, confidence, and score legends. A refusal leaves a question
+unanswered. Check primary sources before relying on model judgments.
+[Question types and limits](https://exa.ai/docs/search/decisions)
+
 ## Timeouts and cancellation
 
 `timeout` on a call is seconds (a number stays a number). `RequestTimeout(total, connect=, read=, write=, pool=)` or a dict with those keys sets httpx phases. A timeout raises `ExaTimeoutError` (`phase` is `connect`, `read`, `write`, `pool`, or `total`). `CancelToken` aborts one call: `token.cancel(reason)` closes that call's private client and raises `ExaCancelledError`. `with RequestScope(cancel=token):` covers every request in the block. An explicit `cancel=` wins over the scope. Uncancelled calls keep the shared client.
@@ -62,7 +91,7 @@ Request just enough content for the next decision:
 
 ```python
 results = exa.search("incremental view maintenance benchmark", num_results=5,
-                     with_highlights=True, highlights_max_characters=600)
+                     with_highlights=True)
 urls = [r.url for r in results][:3]
 pages = exa.fetch(urls=urls, include_meta=True, max_characters=6000)
 for page in pages["results"]:
@@ -73,7 +102,7 @@ cached = exa.search(
     "nearest pharmacy open now", mode="lite", num_results=5,
     objective="Prefer pages that name hours and a street address.",
     user_location={"latitude": 37.77, "longitude": -122.42},
-    highlights_dynamic=True, highlights_verbosity="low",
+    with_highlights=True,
 )
 print(cached.notices)
 print(cached.to_agent())
@@ -89,17 +118,20 @@ than guaranteeing faithful Markdown; `highlights` and `summary` request excerpts
 and generated summaries. Use `with_highlights`, `highlights_query`,
 `with_summary`, `summary_query`, and `summary_schema` for targeted extraction.
 `max_characters` and highlight caps are 1–1000000 and can truncate evidence.
-`highlights_dynamic=True` or `highlights_verbosity` (`low` | `medium` | `high`)
-sends `Exa-Beta: dynamic-highlights-2026-08-28`. The 3.0 announcement calls
-Dynamic Highlights generally available; the OpenAPI spec still rejects those
-fields without the header. Neither is compatible with `highlights_max_characters`.
-`snapshot_as_of` is `YYYY-MM-DD` or an ISO date-time, returns a stored version,
-never live-fetches, and is allowed on `lite`. `max_age_hours` is -1 (cache) through
-720; `0` requests a fresh fetch. `lite` rejects freshness.
+[Dynamic Highlights](https://exa.ai/docs/search/highlights) is the default when
+requesting excerpts. Use `highlights_max_characters` for a per-URL limit.
+Explicit legacy `highlights_dynamic` and `highlights_verbosity` still send the
+old header and cannot be combined with a character cap.
 
-`.warnings` (code, path, message) are request diagnostics: logged as `ExaWarning`
-and omitted from `to_agent()`. `.notices` travel with the results; `to_agent()`
-and `run()` include them. `resolved_search_type` may be empty; do not branch on it.
+[Snapshot](https://exa.ai/docs/search/snapshot) accepts an ISO date (midnight UTC)
+or timestamp. Use Auto or Lite and omit freshness, live crawl and subpage
+options. Deep search cannot use Snapshot. Published-date filters can be ignored.
+Check `IGNORED_FIELD` diagnostics alongside hits. Archive the original response
+when exact replay matters. A cutoff alone cannot freeze ranking.
+
+`.warnings` are logged as `ExaWarning`. Ignored publication filters also appear
+in `run()` and `to_agent()`. Other diagnostics stay in `to_meta()`. `.notices`
+travel with the results. `resolved_search_type` may be empty.
 Product, local-business, sports, weather, market, flight, event, transit, and
 podcast coverage is natural-language index coverage, not a new category.
 
@@ -147,7 +179,10 @@ latencies, not elapsed wall time.
 
 Catch `ExaAuthError`, `ExaBadRequestError`, `ExaPlanError`, `ExaNotFoundError`,
 `ExaRateLimitError`, and `ExaServerError` as appropriate (all derive from
-`ExaError`). The request layer retries transient HTTP failures. Do not repeatedly
+`ExaError`). For rate limits and transient failures, check
+`exc.retry_after_seconds`. If the provider requests more than eight seconds,
+the client returns the error immediately and leaves the wait to the caller.
+Do not repeatedly
 retry auth, validation, or entitlement errors. Correct parameters or use an
 available path while stating the limitation. For uncertain writes, inspect the
 existing resource before retrying creation.

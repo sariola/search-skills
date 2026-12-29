@@ -1,15 +1,9 @@
 // Deeper probe: exercise the full Exa tool surface — core search, agent runs
-// (incl. chained/stop/events), bulk websets (create→add_search→items→cancel→
+// (incl. chained/events), bulk websets (create→add_search→items→cancel→
 // delete lifecycle with cleanup), and server-side batches. Each plan-gated
 // surface tolerates a category==="plan" (403) — that proves the request reached
 // the right route; a bad body would 400/422 (bad_request).
 //
-// NOTE on stop/cancel: exa_agent (the tool) blocks until a run is terminal, so
-// by the time the probe can call exa_agent_stop the run is already done and the
-// API correctly 400s ("can't stop a finished run"). That 400 still proves the
-// route + stop-reason enum are wired (pickEnum validated the reason
-// client-side before the request left), so the probe treats a stop/cancel
-// against a terminal run as an acceptable outcome.
 import { Client } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 
@@ -79,13 +73,12 @@ ok = (await call("exa_fetch", {
   urls: ["https://exa.ai/"], withText: true, textMaxCharacters: 800, links: 3, withHighlights: true,
 }, "fetch(text-object + extras.links + highlights)")).passed && ok;
 
-// Exa 3.0: lite is cached and rejects summary; dynamic highlights send the beta header.
+// Ordinary highlights use dynamic allocation.
 ok = (await call("exa_search", {
   query: "household solar installation cost",
   searchType: "lite",
   numResults: 3,
   withHighlights: true,
-  highlightsDynamic: true,
   objective: "Prefer recent government or utility figures",
   userLocation: { country: "US", latitude: 37.7, longitude: -122.4 },
 }, "search(lite + dynamic highlights + location)")).passed && ok;
@@ -134,13 +127,7 @@ if (runId && agent1.category !== "plan") {
       metadata: { probe: "chained" },
     }, "agent(chained via previousRunId)", { planGateOk: true });
     if (!chain.passed) ok = false;
-    const chainId = chain.raw?.id;
-    if (chainId && chain.category !== "plan") {
-      // stop/cancel a run that exa_agent already drove to terminal → the API
-      // correctly 400s; that still proves the route + reason-enum are wired.
-      const stop = await call("exa_agent_stop", { runId: chainId, reason: "budget_reached" }, "agent_stop(reason=budget_reached)", { planGateOk: true, tolerate: ["bad_request", "http"] });
-      if (!stop.passed) ok = false;
-    }
+    // The low-effort chain is ineligible for graceful stop. A fixture covers that route.
   }
 }
 

@@ -8,13 +8,14 @@ from __future__ import annotations
 
 import contextvars
 import json
+import math
 import os
 import re
 import time
 import urllib.parse
 import warnings
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterator, List, Optional, Set, Union
 
@@ -26,6 +27,12 @@ import httpx
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from email.utils import parsedate_to_datetime
+
+from ._http_utils import (
+    MAX_RETRY_WAIT as _MAX_RETRY_WAIT,
+    retry_after_seconds as _retry_after_seconds,
+    seek_api_key as _seek_api_key,
+)
 
 _ENGINE_LIMITS = httpx.Limits(max_connections=16, max_keepalive_connections=8)
 # Hard ceiling on parallel in-flight = the keep-alive connection pool. A worker
@@ -73,23 +80,6 @@ def _pool() -> ThreadPoolExecutor:
                 _WORKERS = ThreadPoolExecutor(
                     max_workers=_POOL_MAX, thread_name_prefix="exa")
     return _WORKERS
-
-
-def _retry_after_seconds(resp, fallback: float) -> float:
-    if resp is None:
-        return fallback
-    raw = (resp.headers.get("Retry-After") or resp.headers.get("retry-after") or "").strip()
-    if not raw:
-        return fallback
-    try:
-        return max(0.05, min(float(raw), 8.0))
-    except ValueError:
-        pass
-    try:
-        dt = parsedate_to_datetime(raw)
-        return max(0.05, min(dt.timestamp() - time.time(), 8.0))
-    except Exception:
-        return fallback
 
 
 def _fanout(jobs, *, concurrency: int = 8):
@@ -201,20 +191,12 @@ from ._async import (
 
 DEFAULT_API_URL = "https://api.exa.ai"
 WEBSETS_API_URL = "https://api.exa.ai/websets"   # WebSets / imports / webhooks / events / team
-__version__ = "0.19.0"
+__version__ = "0.21.1"
 
-# Beta feature headers (Exa-Beta) the API requires for opt-in features.
-#   * agent-max-effort-...  → POST /agent/runs/{id}/stop only (graceful stop is
-#     supported solely for effort=max runs; every other agent endpoint is fine
-#     without a beta header).
-#   * batches-...           → every /batches* endpoint (create/get/list/
-#     cancel/delete). Omitting it 403s even on plans that enable /batches.
-AGENT_STOP_BETA_HEADER = "agent-max-effort-2026-07-27"
+# Batches still require explicit opt-in. Agent stop is generally available.
 BATCHES_BETA_HEADER = "batches-2026-06-06"
-# Dynamic Highlights and highlight verbosity are still a beta in the OpenAPI
-# spec (requests without this header are rejected), even though the Exa 3.0
-# blog calls the feature generally available. Sent only when dynamic or
-# verbosity is set.
+# Ordinary highlights already use dynamic allocation. Keep the beta token
+# only for callers explicitly requesting the older dynamic/verbosity fields.
 DYNAMIC_HIGHLIGHTS_BETA = "dynamic-highlights-2026-08-28"
 HIGHLIGHT_VERBOSITIES = ("low", "medium", "high")
 _USER_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -231,7 +213,7 @@ LEGACY_SEARCH_TYPES = {
 # lite rejects every other field with a 400 that names it.
 _LITE_TOP_LEVEL = {
     "query", "type", "objective", "userIdentifier", "category", "numResults",
-    "contents", "userLocation", "includeDomains", "excludeDomains",
+    "contents", "decisions", "userLocation", "includeDomains", "excludeDomains",
     "startPublishedDate", "endPublishedDate", "moderation", "compliance",
 }
 _LITE_CONTENTS = {"highlights", "text", "snapshotAsOf"}
@@ -277,6 +259,8 @@ MODES = {
 class ExaError(RuntimeError):
     """Raised when the Exa API rejects a request or an invalid option combo is given."""
 
+    retry_after_seconds: float | None = None
+
 
 class ExaAuthError(ExaError):
     """401: the API key is missing, invalid, or revoked. Re-run /login or re-export EXA_API_KEY."""
@@ -305,7 +289,7 @@ class ExaServerError(ExaError):
 class ExaWarning(UserWarning):
     """A search response ``warnings[]`` entry: a request field was accepted and had no effect.
 
-    Log it. Do not pass it to a model. ``notices`` are the model-facing counterpart.
+    Log it. Keep ignored publication dates with the results. ``notices`` are the model-facing counterpart.
     """
 
 
@@ -365,17 +349,52 @@ class CancelToken:
     """Cooperative abort for one or more in-flight Exa requests.
 
     ``cancel()`` unblocks a request made with this token: that call uses a
-    private client the watcher closes. Requests without a token keep using
+    private client registered until the call completes. Requests without a token keep using
     the shared client.
     """
 
     def __init__(self):
         self._event = threading.Event()
+        self._lock = threading.Lock()
+        self._clients: set[httpx.Client] = set()
         self.reason = "Request cancelled."
 
     def cancel(self, reason: str = "Request cancelled.") -> None:
-        self.reason = reason or "Request cancelled."
-        self._event.set()
+        with self._lock:
+            self.reason = reason or "Request cancelled."
+            self._event.set()
+            clients, self._clients = self._clients, set()
+        # Never close a connection under the token lock.
+        for client in clients:
+            try:
+                client.close()
+            except Exception:
+                # One failing close must not prevent aborting the other calls.
+                pass
+
+    @contextmanager
+    def _client(self, timeout):
+        """Close once, either on cancellation or when the request finishes."""
+        self.raise_if_cancelled()
+        client = _one_shot_client(timeout)
+        with self._lock:
+            registered = not self.cancelled
+            if registered:
+                self._clients.add(client)
+        try:
+            self.raise_if_cancelled()
+            yield client
+            self.raise_if_cancelled()
+        except (httpx.HTTPError, RuntimeError) as exc:
+            if self.cancelled:
+                raise ExaCancelledError(self.reason) from exc
+            raise
+        finally:
+            with self._lock:
+                should_close = not registered or client in self._clients
+                self._clients.discard(client)
+            if should_close:
+                client.close()
 
     @property
     def cancelled(self) -> bool:
@@ -415,97 +434,16 @@ class RequestScope:
         return False
 
 
-_API_KEY_NAMES = ['EXA_API_KEY']
-_API_LABEL = "exa"
-_API_KEY_CACHE = {}
+_API_KEY_NAMES = ('EXA_API_KEY',)
 
-def _seek_api_key(names=None):
-    from pathlib import Path
-    names = names or _API_KEY_NAMES
-    for n in names:
-        v = os.environ.get(n, "")
-        if v and not v.startswith("${"):
-            return v
-    home = Path.home()
-    files = []
-    pe = os.environ.get("PRIME_DOTENV", "")
-    if pe:
-        files.append(Path(pe))
-    files += [
-        home / ".prime" / "agent" / ".env",
-        home / ".prime" / ".env",
-        home / ".config" / "prime" / "env",
-        home / ".env",
-    ]
-    try:
-        from dotenv import dotenv_values
-        for p in files:
-            if p.exists() and p.is_file():
-                d = dotenv_values(str(p))
-                for n in names:
-                    if d.get(n):
-                        return d[n].strip()
-    except Exception:
-        pass
-    stem = names[0].split("_")[0].lower()
-    key_files = [p for p in (
-        home / ".prime" / "agent" / "keys" / f"{stem}.key",
-        home / ".prime" / "agent" / "keys" / f"{names[0].lower()}.key",
-        home / ".prime" / "agent" / "keys" / "secrets.env",
-        home / ".prime" / "keys" / f"{stem}.env",
-        home / f".{stem}.env",
-    )] + files
-    for p in key_files:
-        v = _read_key_file(p, names)
-        if v:
-            return v
-    return ""
-
-def _read_key_file(path, names):
-    from pathlib import Path
-    try:
-        if not Path(path).is_file():
-            return None
-        raw = Path(path).read_text(errors="ignore")
-    except (OSError, TypeError):
-        return None
-    for line in raw.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        if "=" in line:
-            k, _, v = line.partition("=")
-            if k.strip() in names and v.strip():
-                return v.strip().strip("'\"")
-        elif len(line) >= 12 and "/" not in line and line not in names:
-            return line.strip().strip("'\"")
-    return None
 
 def _get_api_key():
-    """Resolve the Exa API key, caching a hit on the first env-var source.
-
-    The cache is invalidated when the originating environment variable is
-    removed or changed, so a key rotation is picked up without a process
-    restart. Raises ``ExaAuthError`` (not a bare ``RuntimeError``) when no key
-    can be found, matching the documented error contract.
-    """
-    label = _API_LABEL
-    cached = _API_KEY_CACHE.get(label)
-    if cached:
-        key = cached if isinstance(cached, str) else cached[0]
-        # Trust the cache unless a candidate env var now differs from it —
-        # that detects rotation or removal without re-reading key files.
-        if all(os.environ.get(n, "") in ("", key) for n in _API_KEY_NAMES):
-            return key
     key = _seek_api_key(_API_KEY_NAMES)
     if not key:
         raise ExaAuthError(
-            f"{label} search is not configured: no API key "
-            f"({', '.join(_API_KEY_NAMES)}) was found in the environment "
-            f"or any key file. Ask the user to run /login (choose {label}) "
-            f"or export {_API_KEY_NAMES[0]}; the skill picks it up automatically."
+            "Missing Exa credential. Configure EXA_API_KEY in the caller's environment "
+            "or a provider key file."
         )
-    _API_KEY_CACHE[label] = key
     return key
 
 
@@ -552,44 +490,26 @@ def _as_timeout(exc: BaseException) -> ExaTimeoutError:
 
 
 def _one_shot_client(timeout):
-    """Private client so a cancel watcher can close this call without the shared pool."""
+    """Private client so a token can cancel one call without closing the shared pool."""
     return httpx.Client(
         timeout=timeout,
-        follow_redirects=True,
+        follow_redirects=False,
         headers={"Accept": "application/json"},
         limits=httpx.Limits(max_connections=1, max_keepalive_connections=0),
     )
 
 
 def _dispatch_http(method, url, path, *, params, json_body, headers, timeout, cancel):
-    """One HTTP attempt. A cancel token uses a private client a watcher can close."""
+    """One attempt. Keep the provider key on the authenticated endpoint."""
     timeout_arg = _coerce_timeout(timeout)
     active = _resolve_cancel(cancel)
+    kwargs = dict(params=params, json=json_body, headers=headers,
+                  timeout=timeout_arg, follow_redirects=False)
     try:
         if active is None:
-            return _http().request(
-                method, url, params=params, json=json_body,
-                headers=headers, timeout=timeout_arg,
-            )
-        active.raise_if_cancelled()
-        client = _one_shot_client(timeout_arg)
-
-        def _watch():
-            active.wait()
-            try:
-                client.close()
-            except Exception:
-                pass
-
-        threading.Thread(target=_watch, name="exa-cancel", daemon=True).start()
-        try:
-            active.raise_if_cancelled()
-            return client.request(
-                method, url, params=params, json=json_body,
-                headers=headers, timeout=timeout_arg,
-            )
-        finally:
-            client.close()
+            return _http().request(method, url, **kwargs)
+        with active._client(timeout_arg) as client:
+            return client.request(method, url, **kwargs)
     except httpx.TimeoutException as exc:
         if active is not None and active.cancelled:
             raise ExaCancelledError(active.reason) from exc
@@ -605,53 +525,37 @@ def _dispatch_http(method, url, path, *, params, json_body, headers, timeout, ca
 
 @contextmanager
 def _open_stream(method, url, *, json_body, headers, timeout, cancel=None) -> Iterator[Any]:
-    """SSE response. No cancel token keeps ``httpx.stream`` so existing tests patch it."""
+    """Check the HTTP status before handing the unread body to the SSE reader."""
     timeout_arg = _coerce_timeout(timeout)
     active = _resolve_cancel(cancel)
-    if active is None:
-        try:
-            with httpx.stream(method, url, json=json_body, headers=headers, timeout=timeout_arg) as resp:
-                yield resp
-        except httpx.TimeoutException as exc:
-            raise _as_timeout(exc) from exc
-        return
-    active.raise_if_cancelled()
-    client = _one_shot_client(timeout_arg)
-
-    def _watch():
-        active.wait()
-        try:
-            client.close()
-        except Exception:
-            pass
-
-    threading.Thread(target=_watch, name="exa-cancel", daemon=True).start()
+    manager = active._client(timeout_arg) if active is not None else nullcontext(httpx)
     try:
-        active.raise_if_cancelled()
-        with client.stream(method, url, json=json_body, headers=headers) as resp:
+        with manager as client, client.stream(
+            method, url, json=json_body, headers=headers, timeout=timeout_arg, follow_redirects=False
+        ) as resp:
+            if not 200 <= resp.status_code < 300:
+                status = resp.status_code
+                kind = {401: ExaAuthError, 403: ExaPlanError, 404: ExaNotFoundError,
+                        400: ExaBadRequestError, 422: ExaBadRequestError, 429: ExaRateLimitError}
+                error_type = kind.get(status, ExaServerError if status >= 500 else ExaError)
+                error = error_type(f"Exa stream request failed (HTTP {status}).")
+                error.retry_after_seconds = _retry_after_seconds(resp)
+                raise error
             yield resp
     except httpx.TimeoutException as exc:
-        if active.cancelled:
-            raise ExaCancelledError(active.reason) from exc
         raise _as_timeout(exc) from exc
     except httpx.HTTPError as exc:
-        if active.cancelled:
-            raise ExaCancelledError(active.reason) from exc
-        raise
-    finally:
-        client.close()
+        raise ExaError(f"Exa stream failed ({type(exc).__name__}).") from exc
 
 
 def _agent_budget(effort: str, max_cost_dollars, max_duration_seconds) -> dict:
-    """OpenAPI AgentBudget. Cost is 1–100 on auto/ultra. Duration is 300–10800 on ultra only."""
+    """Cost caps apply to enrichment only on fixed efforts. Duration is ultra-only."""
     budget: dict[str, Any] = {}
     if max_cost_dollars is not None:
         if isinstance(max_cost_dollars, bool) or not isinstance(max_cost_dollars, (int, float)):
             raise ExaBadRequestError("max_cost_dollars must be a number from 1 to 100.")
         if not (1 <= float(max_cost_dollars) <= 100):
             raise ExaBadRequestError("max_cost_dollars must be between 1 and 100.")
-        if effort not in ("auto", "ultra"):
-            raise ExaBadRequestError("max_cost_dollars applies only to effort 'auto' or 'ultra'.")
         budget["maxCostDollars"] = float(max_cost_dollars)
     if max_duration_seconds is not None:
         if isinstance(max_duration_seconds, bool) or not isinstance(max_duration_seconds, int):
@@ -700,9 +604,9 @@ def _request(method: str, path: str, api_key: str, *, base: str = DEFAULT_API_UR
             headers={"x-api-key": api_key, **(extra_headers or {})},
             timeout=timeout, cancel=cancel,
         )
-        if resp.status_code < 400:
+        if 200 <= resp.status_code < 300:
             try:
-                return resp.json()
+                payload = resp.json()
             except Exception:
                 # A 2xx with an empty or non-JSON body is a contract violation,
                 # not a silent success.
@@ -710,6 +614,11 @@ def _request(method: str, path: str, api_key: str, *, base: str = DEFAULT_API_UR
                     f"Exa endpoint {path} returned {resp.status_code} with an "
                     f"unparseable (non-JSON) body. Detail: {resp.text[:300]}"
                 )
+            if path == "/search" and not isinstance(payload, dict):
+                raise ExaError("Expected a JSON object from Exa /search.")
+            return payload
+        if 300 <= resp.status_code < 400:
+            raise ExaError(f"Unexpected redirect from Exa {path} ({resp.status_code}).")
         last_resp = resp
         try:
             _body = resp.json()
@@ -725,8 +634,15 @@ def _request(method: str, path: str, api_key: str, *, base: str = DEFAULT_API_UR
         status = resp.status_code
         # transient: retry ONLY idempotent requests, then classify as
         # rate/server after exhausting attempts (or immediately if not retryable)
-        if status in (429, 500, 502, 503, 504) and attempt < _retries and _idempotent:
-            time.sleep(_retry_after_seconds(resp, 2 ** attempt * 0.5))
+        delay = _retry_after_seconds(resp)
+        if (status in (429, 500, 502, 503, 504) and attempt < _retries and _idempotent
+                and (delay is None or delay <= _MAX_RETRY_WAIT)):
+            wait = max(0.05, delay) if delay is not None else 2 ** attempt * 0.5
+            active = _resolve_cancel(cancel)
+            if active is None:
+                time.sleep(wait)
+            elif active.wait(wait):
+                active.raise_if_cancelled()
             continue
         if status == 404:
             raise ExaNotFoundError(
@@ -751,14 +667,16 @@ def _request(method: str, path: str, api_key: str, *, base: str = DEFAULT_API_UR
                 f"Check param combinations and output_schema. Detail: {detail}"
             )
         if status == 429:
-            raise ExaRateLimitError(
-                f"Exa rate limit / quota hit (429) after {_retries} retries. Slow down "
+            error = ExaRateLimitError(
+                f"Exa rate limit / quota hit (429) after {attempt} retries. Slow down "
                 f"or top up credits at dashboard.exa.ai. Detail: {detail}"
             )
-        raise ExaServerError(
-            f"Exa API transient failure ({status}) after {_retries} retries. Retry later; "
-            f"if persistent, contact hello@exa.ai. Detail: {detail}"
-        )
+        else:
+            error = ExaServerError(
+                f"Exa API failure ({status}) after {attempt} retries. Retry later. Detail: {detail}"
+            )
+        error.retry_after_seconds = delay
+        raise error
     # unreachable
     raise ExaServerError(f"Exa API request failed without a usable response. Detail: {detail}")
 
@@ -1262,6 +1180,7 @@ class SearchResults:
         self.request_id = request_id or (raw or {}).get("requestId") or ""
         self.cost_dollars = cost_dollars if cost_dollars is not None else (raw or {}).get("costDollars")
         self.output = output if output is not None else (raw or {}).get("output")
+        self.decisions = (raw or {}).get("decisions")
         self.resolved_search_type = resolved_search_type or (raw or {}).get("resolvedSearchType") or ""
         st = search_time_ms if search_time_ms is not None else (raw or {}).get("searchTime")
         self.search_time_ms: Optional[float] = float(st) if st is not None else None
@@ -1352,6 +1271,11 @@ class SearchResults:
             out["cost"] = cost
         if self.request_id:
             out["request_id"] = self.request_id
+        if self.decisions is not None:
+            out["decisions"] = self.decisions
+        ignored = _ignored_publication_dates(self.warnings)
+        if ignored:
+            out["warnings"] = ignored
         if self.notices:
             out["notices"] = self.notices
         return out
@@ -1362,6 +1286,7 @@ class SearchResults:
             "query": self.query,
             "count": len(self.results),
             "request_id": self.request_id,
+            **({"decisions": self.decisions} if self.decisions is not None else {}),
             "resolved_search_type": self.resolved_search_type,
             "search_time_ms": self.search_time_ms,
             "cost_dollars": self.cost_dollars,
@@ -1607,15 +1532,77 @@ def _normalize_objective(value):
 
 
 def _normalize_snapshot_as_of(value):
-    if value is None or value == "":
+    if value is None:
         return None
     text = str(value).strip()
-    if not _SNAPSHOT_AS_OF_RE.match(text):
-        raise ExaBadRequestError(
-            "snapshot_as_of must be an ISO date (YYYY-MM-DD) or date-time "
-            "(YYYY-MM-DDThh:mm:ssZ)."
-        )
-    return text
+    if _SNAPSHOT_AS_OF_RE.fullmatch(text) and not re.search(r"[+-]\d\d:[6-9]\d$", text):
+        try:
+            datetime.fromisoformat(text.replace("Z", "+00:00"))
+            return text
+        except ValueError:
+            pass
+    raise ExaBadRequestError("snapshot_as_of must be a valid ISO date or date-time.")
+
+
+def _ignored_publication_dates(warnings_out):
+    return [w for w in warnings_out if w.get("code") == "IGNORED_FIELD"
+            and any(k in str(w.get("path")) for k in ("startPublishedDate", "endPublishedDate"))]
+
+
+def _validate_decisions(value, compliance):
+    """Validate the API's named questions before submitting a paid search."""
+    if compliance == "hipaa":
+        raise ExaBadRequestError("decisions is unavailable with HIPAA compliance.")
+    if not isinstance(value, dict) or set(value) - {"questions", "decisionPrompt"}:
+        raise ExaBadRequestError("decisions accepts questions and an optional decisionPrompt.")
+    questions = value.get("questions")
+    if not isinstance(questions, dict) or not 1 <= len(questions) <= 100:
+        raise ExaBadRequestError("decisions.questions must contain 1 to 100 named questions.")
+
+    def nonblank(s):
+        return isinstance(s, str) and bool(s.strip())
+
+    if "decisionPrompt" in value:
+        prompt = value["decisionPrompt"]
+        if not nonblank(prompt) or len(prompt) > 5000:
+            raise ExaBadRequestError("decisionPrompt must contain 1 to 5000 characters.")
+    total = 0
+    for name, question in questions.items():
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name):
+            raise ExaBadRequestError("Invalid decision question name. Use 1–64 letters, digits, _ or -.")
+        if not isinstance(question, dict) or set(question) - {"type", "instructions", "criteria"}:
+            raise ExaBadRequestError(f"Invalid decision question {name}.")
+        kind = question.get("type")
+        instructions = question.get("instructions")
+        if not nonblank(instructions):
+            raise ExaBadRequestError(f"Missing instructions for decision {name}.")
+        criteria = question.get("criteria")
+        if kind == "noul" and "criteria" not in question:
+            labels = []
+        elif kind == "score" and isinstance(criteria, list) and 2 <= len(criteria) <= 10:
+            labels = criteria
+        elif isinstance(criteria, dict) and (
+            (kind == "choice" and 2 <= len(criteria) <= 255)
+            or (kind == "noul" and set(criteria) == {"true", "false"})
+        ):
+            labels = [*criteria, *criteria.values()]
+        else:
+            raise ExaBadRequestError(f"Invalid type or criteria for decision {name}.")
+        if not all(nonblank(item) for item in labels):
+            raise ExaBadRequestError(f"Decision {name} has a blank or invalid criterion.")
+        size = len(name) + len(instructions) + sum(map(len, labels))
+        total += size
+        if size > 5000 or total > 15000:
+            raise ExaBadRequestError("Decisions allow 5000 characters per question and 15000 overall.")
+
+
+def _validate_search_options(body):
+    contents = body.get("contents") or {}
+    if contents.get("snapshotAsOf") and body.get("type") in ("deep", "deep-reasoning"):
+        raise ExaBadRequestError("Snapshot does not support deep search. Choose auto or lite.")
+    if "decisions" in body:
+        _validate_decisions(body["decisions"], body.get("compliance"))
+    _reject_lite(body)
 
 
 def _reject_lite(body: dict) -> None:
@@ -1633,7 +1620,7 @@ def _reject_lite(body: dict) -> None:
             "search type 'lite' rejects "
             + ", ".join(bad)
             + ". It accepts query, objective, userIdentifier, category, numResults, "
-            "contents.highlights, contents.text, contents.snapshotAsOf, userLocation, "
+            "contents.highlights, contents.text, contents.snapshotAsOf, decisions, userLocation, "
             "includeDomains, excludeDomains, startPublishedDate, endPublishedDate, "
             "moderation, and compliance. Cached content only: freshness options are rejected. "
             "Use type 'auto' when you need the other options."
@@ -1741,7 +1728,7 @@ def _contents_block(*, with_text=False, max_characters=None, text_verbosity=None
                     extras_links=0, extras_image_links=0, extras_rich_links=0,
                     extras_rich_image_links=0, extras_code_blocks=0, max_age_hours=None,
                     snapshot_as_of=None, filter_empty_results=False,
-                    subpages=0, subpage_target=None, livecrawl=False, livecrawl_timeout=None,
+                    subpages=0, subpage_target=None, livecrawl=None, livecrawl_timeout=None,
                     include_sections=None, exclude_sections=None, include_html_tags=False) -> dict:
     """Build an Exa ``contents`` block, only including keys that were set.
 
@@ -1832,6 +1819,12 @@ def _contents_block(*, with_text=False, max_characters=None, text_verbosity=None
         c["maxAgeHours"] = max_age_hours
     snap = _normalize_snapshot_as_of(snapshot_as_of)
     if snap:
+        if (max_age_hours is not None or livecrawl is not None or livecrawl_timeout is not None
+                or subpages or subpage_target):
+            raise ExaBadRequestError(
+                "snapshot_as_of cannot be combined with max_age_hours, livecrawl, "
+                "livecrawl_timeout, subpages or subpage_target."
+            )
         c["snapshotAsOf"] = snap
     if filter_empty_results:
         c["filterEmptyResults"] = True
@@ -1891,6 +1884,7 @@ def search(
     livecrawl: Optional[str] = None, livecrawl_timeout: Optional[int] = None,
     # synthesis / citation-ready answer ------------------------------------
     output_schema: Optional[dict] = None,
+    decisions: Optional[dict] = None,
     system_prompt: Optional[str] = None,
     additional_queries=None,
     objective: Optional[str] = None,
@@ -1923,17 +1917,18 @@ def search(
     ``.answer`` holds the synthesized content and ``.answer_grounding`` the
     per-field source citations.
 
-    Exa 3.0: ``search_type="lite"`` is the low-cost cached type (default: auto).
-    ``objective`` is the task this query serves (max 4096). ``user_location``
-    is a 2-letter country code or ``{country, latitude, longitude}``.
-    ``highlights_dynamic=True`` (or ``highlights_verbosity`` of low|medium|high)
-    sends ``Exa-Beta: dynamic-highlights-2026-08-28``. ``snapshot_as_of`` pins
-    cached page text to an ISO date or date-time. Response ``.notices`` are for
-    the model; ``.warnings`` are request diagnostics.
+    Use with_highlights=True for automatic excerpts. Only explicit legacy
+    dynamic and verbosity fields need a beta header. snapshot_as_of accepts a
+    stored-page date or timestamp. Omit live crawl, freshness and subpages.
+    decisions accepts named questions. SearchResults.decisions retains the
+    API answers, including uncertainty and refusals. Notices and ignored date
+    filters accompany the hits. Other diagnostics are in .warnings.
 
     Returns:
         A SearchResults (iterable of Result, with metadata + synthesis).
     """
+    if snapshot_as_of is not None and search_type in ("deep", "deep-reasoning"):
+        raise ExaBadRequestError("Snapshot does not support deep search. Choose auto or lite.")
     resolved_category, resolved_search_type = _mode_args(mode, category, search_type)
     cat = _category_canon(resolved_category)
     _validate_search_params(num_results, max_characters if (with_text or max_characters) else None,
@@ -1961,20 +1956,6 @@ def search(
     if text_exclude:
         _deprecated("text_exclude", "It is sent as deprecated excludeText.")
         body["excludeText"] = list(text_exclude)
-    if subpages or subpage_target:
-        _deprecated(
-            "subpages/subpage_target on search",
-            "Send the result URLs to fetch() with subpages.",
-        )
-    if livecrawl:
-        _deprecated("livecrawl", "Use max_age_hours (0 fresh, -1 cache only).")
-    if extras_rich_links:
-        _deprecated("extras_rich_links", "Use extras_links.")
-    if extras_code_blocks:
-        _deprecated("extras_code_blocks", "The API ignores it.")
-    if context:
-        _deprecated("context", "Use with_highlights or with_text.")
-
     contents = _contents_block(
         with_text=with_text,
         max_characters=(max_characters if max_characters else None),
@@ -1993,6 +1974,20 @@ def search(
         include_html_tags=include_html_tags, livecrawl=livecrawl,
         livecrawl_timeout=livecrawl_timeout,
     )
+    if subpages or subpage_target:
+        _deprecated(
+            "subpages/subpage_target on search",
+            "Send the result URLs to fetch() with subpages.",
+        )
+    if livecrawl:
+        _deprecated("livecrawl", "Use max_age_hours (0 fresh, -1 cache only).")
+    if extras_rich_links:
+        _deprecated("extras_rich_links", "Use extras_links.")
+    if extras_code_blocks:
+        _deprecated("extras_code_blocks", "The API ignores it.")
+    if context:
+        _deprecated("context", "Use with_highlights or with_text.")
+
     if contents:
         body["contents"] = contents
 
@@ -2019,7 +2014,9 @@ def search(
         body["context"] = context
     if stream:
         body["stream"] = True
-    _reject_lite(body)
+    if decisions is not None:
+        body["decisions"] = decisions
+    _validate_search_options(body)
 
     data = _request(
         "POST", "/search", key, json_body=body, timeout=timeout,
@@ -2099,6 +2096,7 @@ def run(
     include_sections=None, exclude_sections=None, include_html_tags: bool = False,
     livecrawl: Optional[str] = None, livecrawl_timeout: Optional[int] = None,
     output_schema: Optional[dict] = None,
+    decisions: Optional[dict] = None,
     system_prompt: Optional[str] = None,
     additional_queries=None,
     objective: Optional[str] = None,
@@ -2148,7 +2146,7 @@ def run(
         include_html_tags=include_html_tags, livecrawl=livecrawl,
         livecrawl_timeout=livecrawl_timeout,
         output_schema=output_schema, system_prompt=system_prompt,
-        additional_queries=additional_queries, objective=objective,
+        additional_queries=additional_queries, objective=objective, decisions=decisions,
         user_location=user_location, user_identifier=user_identifier,
         moderation=moderation, compliance=compliance, context=context,
         timeout=timeout, cancel=cancel,
@@ -2156,6 +2154,10 @@ def run(
     lines = _fmt(res.results)
     if res.answer:
         lines += f"\n\n--- synthesized answer ---\n{res.answer}"
+    if res.decisions is not None:
+        lines += "\n\n--- decisions ---\n" + json.dumps(res.decisions, ensure_ascii=False)
+    for warning in _ignored_publication_dates(res.warnings):
+        lines += f"\n{warning['code']} {warning['path']}: {warning['message']}"
     if res.notices:
         lines += "\n\n--- notices ---\n" + "\n".join(
             f"- {n.get('code')}: {n.get('message')}" for n in res.notices
@@ -2522,6 +2524,11 @@ class AgentRun:
         return self.cost_dollars.get("total") or 0.0
 
     @property
+    def browse_cost(self) -> Optional[float]:
+        """Browser spend in USD, already included in cost, when reported."""
+        return self.cost_dollars.get("browse")
+
+    @property
     def connects(self) -> Dict[str, Dict[str, Any]]:
         """Per-provider Exa Connect breakdown: tool-call count + USD spend.
 
@@ -2574,6 +2581,8 @@ class AgentRun:
         parts.append(f"**Status:** `{self.status}` · **Run id:** `{self.id or '?'}`" +
                      (f" · **Cost:** ${self.cost:.4f}" if self.cost_dollars else ""))
         parts.append("")
+        if self.browse_cost is not None:
+            parts.append(f"Browser usage included in total: ${self.browse_cost:.4f}")
         if self.text:
             parts.append(str(self.text))
             parts.append("")
@@ -2860,6 +2869,7 @@ def agent(
     system_prompt: Optional[str] = None,
     output_schema: Optional[dict] = None,
     effort: str = "auto",
+    browse: bool = False,
     previous_run_id: Optional[str] = None,
     metadata: Optional[dict] = None,
     data: Optional[List[dict]] = None,
@@ -2874,6 +2884,11 @@ def agent(
     cancel: Optional[CancelToken] = None,
 ) -> AgentRun:
     """Run a full Exa **agentic** workflow and return the completed, cited answer.
+
+    On polling errors, inspect the existing job using agent_get(exc.run_id).
+    exc.last_status records the latest observed state. Browser spend is
+    included in run.cost. max_cost_dollars limits only contact enrichment on
+    fixed efforts. max_duration_seconds applies to ultra only.
 
     This is Exa's most powerful research surface (``/agent/runs``): instead of
     ranking results for you, the agent reasons over the web, pulls evidence, and
@@ -2890,11 +2905,8 @@ def agent(
         output_schema: JSON Schema (draft-07/2019-09/2020-12). When given, the
             completed run's ``.structured`` holds validated structured output;
             fields unsupported by evidence may be ``null``.
-        effort: Cost/reasoning effort: minimal|low|medium|high|xhigh|ultra|auto (default).
-            ``ultra`` is the highest OpenAPI tier. ``max`` is still accepted for
-            the graceful-stop beta.
-        max_cost_dollars: Spend cap in USD, 1–100. Applies only to ``auto`` and ``ultra``.
-        max_duration_seconds: Soft wall-clock cap, integer 300–10800. Applies only to ``ultra``.
+        effort: minimal|low|medium|high|xhigh|ultra|auto (default).
+        browse: Allow browser use on auto or ultra (default False).
         previous_run_id: Completed run ID to continue from (same team).
         metadata: Arbitrary string KV to store with the run (your own tracking).
         data: JSON records for the agent to process/enrich as part of the run.
@@ -2912,9 +2924,20 @@ def agent(
         ExaError: on API errors, on timeout (run still running), or (if
             ``raise_on_failed``) when the run fails.
     """
-    import time
+    if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout) or timeout <= 0):
+        raise ExaBadRequestError("agent timeout must be a positive finite number of seconds.")
+    if (isinstance(poll_interval, bool) or not isinstance(poll_interval, (int, float))
+            or not math.isfinite(poll_interval) or poll_interval < 0):
+        raise ExaBadRequestError("poll_interval must be finite and non-negative.")
+    if effort not in ("minimal", "low", "medium", "high", "xhigh", "auto", "ultra"):
+        raise ExaBadRequestError("Invalid Agent effort. Use auto or ultra for metered runs.")
+    if not isinstance(browse, bool) or (browse and effort not in ("auto", "ultra")):
+        raise ExaBadRequestError("browse must be a boolean and requires auto or ultra when enabled.")
     key = _get_api_key()
     body: dict[str, Any] = {"query": query}
+    if browse:
+        body["browse"] = True
     if system_prompt:
         body["systemPrompt"] = system_prompt
     if output_schema:
@@ -2945,38 +2968,43 @@ def agent(
 
     # Budget includes the create call: compute the deadline *before* POSTing so
     # a slow create cannot push the whole run past `timeout`.
-    deadline = time.time() + timeout
-    created = _request("POST", "/agent/runs", key, json_body=body,
-                       timeout=max(1.0, min(timeout, 30, deadline - time.time())),
-                       cancel=cancel)
+    deadline = time.monotonic() + timeout
+    try:
+        created = _request("POST", "/agent/runs", key, json_body=body,
+                           timeout=min(timeout, 30), cancel=cancel, _idempotent=False)
+    except ExaError as exc:
+        if isinstance(exc, (ExaTimeoutError, ExaServerError)) or type(exc) is ExaError:
+            exc.args = ("Could not confirm Agent creation. Check agent_list() before starting another run.",)
+        raise
     run = AgentRun(created)
-    if run.done:  # rare: already terminal on create
-        if raise_on_failed and run.status == "failed":
-            raise ExaError(f"Exa agent run {run.id} failed (stop_reason={run.stop_reason}). "
-                           f"Try lower effort, a simpler output_schema, or rephrasing the query.")
-        return run
-
+    if not run.id:
+        raise ExaError("Missing run ID. Check agent_list() before starting another run.")
     run_id = run.id
-    def _tick():
-        active = _resolve_cancel(cancel)
-        if active is not None:
-            active.raise_if_cancelled()
-        data = _request("GET", f"/agent/runs/{run_id}", key, timeout=min(timeout, 45), cancel=cancel)
-        nxt = AgentRun(data)
-        return nxt if nxt.done else None
-    done = _poll_until(_tick, deadline=deadline,
-                       initial=min(0.25, float(poll_interval or 2.0)),
-                       cap=max(0.5, float(poll_interval or 2.0)))
-    if done is None:
-        raise ExaError(
-            f"agent() run {run.id} did not finish within {timeout}s (status={run.status}). "
-            "Increase `timeout`, use effort='minimal', or poll '/agent/runs/{id}' to continue."
-        )
-    run = done
-
-    if raise_on_failed and run.status == "failed":
-        raise ExaError(f"Exa agent run {run.id} failed (stop_reason={run.stop_reason}). "
-                       f"Try lower effort, a simpler output_schema, or rephrasing the query.")
+    poll_delay = max(0.05, min(0.25, poll_interval or 2.0))
+    poll_cap = max(0.5, poll_interval or 2.0)
+    try:
+        while not run.done:
+            active = _resolve_cancel(cancel)
+            if active is not None:
+                active.raise_if_cancelled()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ExaTimeoutError(f"Agent wait exceeded {timeout}s.")
+            data = _request("GET", f"/agent/runs/{urllib.parse.quote(run_id, safe='')}", key,
+                            timeout=min(remaining, 45), cancel=cancel, _retries=0)
+            if not isinstance(data, dict) or data.get("id") != run_id or not data.get("status"):
+                raise ExaError("Incomplete or mismatched Agent status response.")
+            run = AgentRun(data)
+            if not run.done:
+                time.sleep(max(0, min(poll_delay, deadline - time.monotonic())))
+                poll_delay = min(poll_delay * 1.6, poll_cap)
+        if raise_on_failed and run.status == "failed":
+            raise ExaError(f"Agent failed (stop_reason={run.stop_reason}).")
+    except ExaError as exc:
+        exc.run_id = run_id
+        exc.last_status = run.status
+        exc.args = (f"{exc} Last status: {run.status}. Inspect agent_get({run_id!r}).",)
+        raise
     return run
 
 
@@ -3257,12 +3285,6 @@ def stream_answer(query, *, output_schema=None, text=False,
     request_id_meta = ""
     with _open_stream("POST", f"{DEFAULT_API_URL}/answer", json_body=body,
                       headers={"x-api-key": key}, timeout=timeout, cancel=cancel) as resp:
-        if resp.status_code >= 400:
-            try:
-                detail = resp.json()
-            except Exception:
-                detail = resp.text[:500]
-            raise ExaError(f"stream_answer: {resp.status_code} {detail}")
         for line in resp.iter_lines():
             if not line or not line.startswith("data:"):
                 continue
@@ -3363,12 +3385,6 @@ def stream_answer_source(query, *, output_schema=None, citation_format=None,
 
     with _open_stream("POST", f"{DEFAULT_API_URL}/answer", json_body=body,
                       headers={"x-api-key": key}, timeout=timeout) as resp:
-        if resp.status_code >= 400:
-            try:
-                detail = resp.json()
-            except Exception:
-                detail = resp.text[:500]
-            raise ExaError(f"stream_answer_source: {resp.status_code} {detail}")
 
         frame_buffer: List[str] = []
         for line in resp.iter_lines():
@@ -3466,7 +3482,18 @@ def stream_search(query, *, num_results=5, mode="auto", search_type=None,
     identifier = _normalize_user_identifier(kwargs.get("user_identifier"))
     if identifier:
         body["userIdentifier"] = identifier
-    _reject_lite(body)
+    if kwargs.get("compliance"):
+        body["compliance"] = kwargs["compliance"]
+    if kwargs.get("decisions") is not None:
+        body["decisions"] = kwargs["decisions"]
+    if kwargs.get("snapshot_as_of") is not None:
+        body["contents"] = _contents_block(**{
+            k: kwargs[k] for k in ("snapshot_as_of", "max_age_hours", "livecrawl",
+                                   "livecrawl_timeout", "subpages", "subpage_target")
+            if k in kwargs
+        })
+    _validate_search_options(body)
+    decisions_out = None
     results_out = None
     output_out = None
     grounding_out = None      # per-field citation delta (type "grounding" event)
@@ -3479,12 +3506,6 @@ def stream_search(query, *, num_results=5, mode="auto", search_type=None,
     warned: List[dict] = []
     with _open_stream("POST", f"{DEFAULT_API_URL}/search", json_body=body,
                       headers=stream_headers, timeout=timeout) as resp:
-        if resp.status_code >= 400:
-            try:
-                detail = resp.json()
-            except Exception:
-                detail = resp.text[:500]
-            raise ExaError(f"stream_search: {resp.status_code} {detail}")
         for line in resp.iter_lines():
             if not line or not line.startswith("data:"):
                 continue
@@ -3499,6 +3520,8 @@ def stream_search(query, *, num_results=5, mode="auto", search_type=None,
                 request_id_meta = obj.get("requestId") or ""
             if search_time_meta is None and obj.get("searchTime") is not None:
                 search_time_meta = obj.get("searchTime")
+            if obj.get("decisions") is not None:
+                decisions_out = obj["decisions"]
             if obj.get("warnings") and not warned:
                 warned = _api_warnings(obj)
             if obj.get("notices") and not noticed:
@@ -3531,6 +3554,7 @@ def stream_search(query, *, num_results=5, mode="auto", search_type=None,
             unique_cites.append(c)
     yield {
         "results": results_out,
+        **({"decisions": decisions_out} if decisions_out is not None else {}),
         "output": output_out,
         "grounding": grounding_out,
         "citations": unique_cites,
@@ -3913,32 +3937,13 @@ def agent_cancel(run_id):
 
 
 def agent_stop(run_id, *, reason="budget_reached"):
-    """Halt a running agent run at the next safe checkpoint.
+    """Finish high, xhigh or ultra early and keep partial results.
 
-    Distinct from :func:`agent_cancel`: *cancel* aborts the run (final status
-    ``cancelled``); *stop* tells the run to stop cleanly once it reaches a
-    checkpoint (e.g. it has satisfied the output schema or hit the budget), so
-    partial work can be kept. ``reason`` is one of the API's stop reasons:
-    ``schema_satisfied`` | ``budget_reached`` | ``stopped`` | ``error`` |
-    ``cancelled``.
-
-    Graceful stop is supported **only for effort=max runs** and requires the
-    ``Exa-Beta: agent-max-effort-2026-07-27`` header (sent automatically); for
-    lower-effort runs the API returns 400 — use :func:`agent_cancel` instead.
-    If the run has already reached a terminal status, the existing run is
-    returned unchanged.
-
-    Args:
-        run_id: The agent run's id (``agent_run_...``).
-        reason: Why to stop (default ``budget_reached``).
-
-    Returns:
-        The run snapshot (``{"id", "object", "status", "stopReason", ...}``)
-        after the stop is applied.
+    Already terminal runs are returned unchanged. The legacy reason keyword
+    is accepted for compatibility. The service chooses the stop reason.
     """
-    return _request("POST", f"/agent/runs/{run_id}/stop", _get_api_key(),
-                    json_body={"reason": reason}, _idempotent=True,
-                    extra_headers={"Exa-Beta": AGENT_STOP_BETA_HEADER})
+    return _request("POST", f"/agent/runs/{urllib.parse.quote(run_id, safe='')}/stop",
+                    _get_api_key(), _idempotent=True)
 
 
 def agent_events(run_id, *, limit=None, cursor=None):

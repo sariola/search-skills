@@ -32,6 +32,8 @@
 
 import { AsyncLocalStorage } from "node:async_hooks";
 import { Server, type Tool } from "@modelcontextprotocol/server";
+import { decisionsError, decisionsSchema } from "./decisions.js";
+import { expose, pickRequestTimeoutMs, readResponse, usableKey } from "./transport.js";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
 
 // Per tools/call: HTTP timeout and the MCP notifications/cancelled signal.
@@ -61,16 +63,14 @@ const LEGACY_SEARCH_TYPES: Record<string, string> = {
 };
 // type is an open enum. Recommended values are listed; any other non-empty string is sent through.
 const CATEGORIES = ["company", "publication", "news", "personal site", "financial report", "people"] as const;
-const AGENT_EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "ultra", "auto", "max"] as const;
+const AGENT_EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "ultra", "auto"] as const;
 const TEXT_VERBOSITIES = ["compact", "standard", "full"] as const;
 const HIGHLIGHT_VERBOSITIES = ["low", "medium", "high"] as const;
-// Dynamic Highlights and highlight verbosity still require this beta header
-// (OpenAPI). The Exa 3.0 blog calls the feature generally available; the spec
-// rejects the request without the header, so it is sent only when those fields are set.
+// Only the explicitly selected legacy highlight fields still use this token.
 const DYNAMIC_HIGHLIGHTS_BETA = "dynamic-highlights-2026-08-28";
 const LITE_TOP_LEVEL = new Set([
   "query", "type", "objective", "userIdentifier", "category", "numResults",
-  "contents", "userLocation", "includeDomains", "excludeDomains",
+  "contents", "decisions", "userLocation", "includeDomains", "excludeDomains",
   "startPublishedDate", "endPublishedDate", "moderation", "compliance",
 ]);
 const LITE_CONTENTS = new Set(["highlights", "text", "snapshotAsOf"]);
@@ -82,12 +82,6 @@ const LITE_BANNED = [
 // company and people reject published-date filters. Only people also rejects
 // excludeDomains (the API returns 400).
 const DATE_REJECTING_CATEGORIES = new Set(["company", "people"]);
-// Agent run stop reasons (OpenAPI AgentStopReason). The probe live-verifies
-// which the API actually accepts on a running run.
-const AGENT_STOP_REASONS = ["schema_satisfied", "budget_reached", "stopped", "error", "cancelled"] as const;
-// The /agent/runs/{id}/stop endpoint requires this beta feature header; every
-// other agent endpoint (create, get, list, events, cancel) works without it.
-const AGENT_STOP_BETA_HEADER = "agent-max-effort-2026-07-27";
 // All /batches* endpoints (create, get, list, delete, cancel) require this
 // beta token; without it the API 403s even on plans that enable /batches.
 const BATCHES_BETA_HEADER = "batches-2026-06-06";
@@ -206,7 +200,10 @@ class RateLimiter {
 // message + a machine-readable `category`.
 // ---------------------------------------------------------------------------
 class ExaApiError extends Error {
-  constructor(message: string, public readonly category: string, public readonly status?: number) {
+  runId?: string;
+  lastStatus?: string;
+  constructor(message: string, public readonly category: string, public readonly status?: number,
+              public readonly retryAfterSeconds?: number) {
     super(message);
     this.name = "ExaApiError";
   }
@@ -233,53 +230,17 @@ class ExaClient {
     const { json, base = API_BASE, timeoutMs = 45000, idempotent = method.toUpperCase() === "GET", extraHeaders } = opts;
     const control = callControl.getStore();
     const limitMs = control?.timeoutMs ?? timeoutMs;
-    const signals: AbortSignal[] = [];
-    if (limitMs > 0) signals.push(AbortSignal.timeout(limitMs));
-    if (control?.signal) signals.push(control.signal);
-    const signal = signals.length <= 1 ? signals[0] : AbortSignal.any(signals);
-    const url = `${base}${path}`;
-    let resp: Response;
-    try {
-      resp = await fetch(url, {
-        method,
-        headers: {
-          "x-api-key": this.apiKey,
-          "Content-Type": "application/json",
-          ...(extraHeaders ?? {}),
-        },
-        body: json === undefined ? undefined : JSON.stringify(json),
-        signal,
-      });
-    } catch (error) {
-      if (control?.signal?.aborted) {
-        throw new ExaApiError("Exa request cancelled.", "cancelled", 499);
-      }
-      const name = error instanceof Error ? error.name : "";
-      if (name === "TimeoutError" || name === "AbortError") {
-        throw new ExaApiError(
-          `Exa request to ${path} timed out after ${limitMs}ms.`,
-          "timeout",
-          408,
-        );
-      }
-      throw new ExaApiError(
-        `Exa request to ${path} failed at the transport level (${error instanceof Error ? error.message : error}).`,
-        "http",
-      );
-    }
-    let data: any = undefined;
-    const text = await resp.text();
-    if (text) {
-      try {
-        data = JSON.parse(text);
-      } catch {
-        data = undefined;
-      }
-    }
-    if (resp.ok) {
-      if (data === undefined && text === "") return {};
-      return data ?? {};
-    }
+    if (!usableKey(this.apiKey)) throw new ExaApiError("Configure EXA_API_KEY before searching.", "auth");
+    const { resp, data, text } = await readResponse(base + path, {
+      method,
+      headers: {
+        "x-api-key": this.apiKey,
+        "Content-Type": "application/json",
+        ...(extraHeaders ?? {}),
+      },
+      body: json === undefined ? undefined : JSON.stringify(json),
+    }, limitMs, control?.signal, ExaApiError);
+    if (resp.ok) return data;
     // classify
     let detail = data ?? text.slice(0, 400);
     // Exa's error body is { requestId, error: string, tag }; `detail` above is
@@ -303,10 +264,6 @@ class ExaClient {
       throw new ExaApiError(
         `Exa endpoint ${path} returned 404: resource not found (bad id or path). Detail: ${msg}`,
         "not_found", 404);
-    }
-    if (resp.status === 429) {
-      throw new ExaApiError(
-        `Exa rate limit hit (429). Slow down and retry. Detail: ${msg}`, "rate_limit", 429);
     }
     if (resp.status === 400 || resp.status === 422) {
       throw new ExaApiError(
@@ -358,6 +315,7 @@ class ExaClient {
     if (args.excludeDomains) body.excludeDomains = args.excludeDomains;
     if (args.userLocation) body.userLocation = args.userLocation;
     if (args.objective) body.objective = args.objective;
+    if (args.decisions) body.decisions = args.decisions;
     if (args.userIdentifier) body.userIdentifier = args.userIdentifier;
     if (args.systemPrompt) body.systemPrompt = args.systemPrompt;
     if (args.additionalQueries) body.additionalQueries = args.additionalQueries;
@@ -436,6 +394,7 @@ class ExaClient {
     // under `input`). `data` / `exclusion` nest under `body.input`.
     const body: any = { query: args.query };
     if (args.effort) body.effort = args.effort;
+    if (args.browse) body.browse = true;
     if (args.systemPrompt) body.systemPrompt = args.systemPrompt;
     if (args.outputSchema) body.outputSchema = args.outputSchema;
     const budget: Record<string, number> = {};
@@ -452,40 +411,60 @@ class ExaClient {
     if (args.data && args.data.length) input.data = args.data;
     if (args.exclusion && args.exclusion.length) input.exclusion = args.exclusion;
     if (Object.keys(input).length) body.input = input;
-    const created = await this.rateLimiter.enqueue(
-      () => this.post("/agent/runs", body, { timeoutMs: 45000, idempotent: false }), "exa_agent:create");
-    const runId: string = created.id;
-    const deadline = Date.now() + (args.timeout ?? 120) * 1000;
-    let last: any = created;
-    // Terminal statuses: completed | failed | cancelled.
-    // In-flight statuses: queued | running.
-    while (Date.now() < deadline) {
-      throwIfCancelled(`Exa agent run ${runId}`);
-      last = await this.rateLimiter.enqueue(
-        () => this.get(`/agent/runs/${runId}`, API_BASE, 45000), "exa_agent:poll");
-      if (["completed", "failed", "cancelled"].includes(last?.status)) break;
-      await new Promise((r) => setTimeout(r, 2000));
+    const deadline = performance.now() + (args.timeout ?? 120) * 1000;
+    // Recheck after queueing. A request can expire while waiting for an earlier call.
+    const request = async (method: "GET" | "POST", path: string, json?: object) => {
+      throwIfCancelled("Exa agent request");
+      const remaining = Math.ceil(deadline - performance.now());
+      if (remaining <= 0) throw new ExaApiError("Agent wait expired.", "agent_timeout", 408);
+      const control = callControl.getStore();
+      const timeoutMs = Math.min(remaining, control?.timeoutMs ?? 45000);
+      return callControl.run({ ...control, timeoutMs }, () => this.raw(method, path, {
+        json, idempotent: method === "GET",
+      }));
+    };
+    let last: any;
+    try {
+      last = await this.rateLimiter.enqueue(() => request("POST", "/agent/runs", body), "exa_agent:create");
+    } catch (error) {
+      if (error instanceof ExaApiError && ["timeout", "http", "server"].includes(error.category)) {
+        error.message = "Agent creation could not be confirmed. Check exa_agent_list before submitting again.";
+      }
+      throw error;
     }
-    if (last?.status === "completed") {
+    const runId = last?.id;
+    if (!runId) throw new ExaApiError("Missing run ID. Check exa_agent_list before submitting again.", "http");
+    try {
+      while (!["completed", "failed", "cancelled"].includes(last.status)) {
+        throwIfCancelled("Exa agent run " + runId);
+        const polled = await this.rateLimiter.enqueue(
+          () => request("GET", "/agent/runs/" + encodeURIComponent(runId)), "exa_agent:poll");
+        if (polled?.id !== runId || !polled.status) {
+          throw new ExaApiError("Incomplete or mismatched Agent status response.", "http");
+        }
+        last = polled;
+        if (!["completed", "failed", "cancelled"].includes(last.status)) {
+          // Timers can wake fractions of a millisecond early. If the next poll
+          // falls outside the budget, no additional GET should be queued.
+          const left = deadline - performance.now();
+          if (left > 0) {
+            await new Promise(resolve => setTimeout(resolve, Math.min(2000, Math.ceil(left))));
+          }
+          if (left <= 2000) throw new ExaApiError("Agent wait expired.", "agent_timeout", 408);
+        }
+      }
+      if (last.status === "failed") {
+        throw new ExaApiError("Agent failed. " + (last.output?.text ?? last.stopReason ?? ""), "agent_failed", 500);
+      }
+      if (last.status === "cancelled") throw new ExaApiError("Agent cancelled.", "agent_cancelled", 409);
       return last;
+    } catch (cause) {
+      const error = cause instanceof ExaApiError ? cause : new ExaApiError("Agent polling failed.", "error");
+      error.runId = runId;
+      error.lastStatus = last?.status ?? "unknown";
+      error.message += ` Inspect the existing run with exa_agent_get (runId: ${runId}, status: ${error.lastStatus}).`;
+      throw error;
     }
-    if (last?.status === "failed") {
-      throw new ExaApiError(
-        `Exa agent run ${runId} failed${last?.stopReason ? ` (stopReason: ${last.stopReason})` : ""}. ` +
-        `${last?.output?.text ?? ""}`.trim(),
-        "agent_failed", 500);
-    }
-    if (last?.status === "cancelled") {
-      throw new ExaApiError(`Exa agent run ${runId} was cancelled.`, "agent_cancelled", 409);
-    }
-    // Deadline reached while still queued/running: the remote run may still be
-    // running. Surface it as a timeout, NOT a success — the model must not be
-    // told the research finished when it did not.
-    throw new ExaApiError(
-      `Exa agent run ${runId} not finished after ${(args.timeout ?? 120)}s ` +
-      `(status ${last?.status ?? "unknown"}). The run may still be running; call exa_agent again with a ` +
-      `larger timeout or check back later.`,
-      "agent_timeout", 408);
   }
 
   // ---- agent run management (inspect / control prior + running runs) ----
@@ -510,13 +489,9 @@ class ExaClient {
       "exa_agent_cancel");
   }
 
-  agentStop(runId: string, reason: string) {
+  agentStop(runId: string) {
     return this.rateLimiter.enqueue(
-      () => this.post(
-        `/agent/runs/${encodeURIComponent(runId)}/stop`,
-        { reason },
-        { timeoutMs: 45000, idempotent: true, extraHeaders: { "Exa-Beta": AGENT_STOP_BETA_HEADER } },
-      ),
+      () => this.post(`/agent/runs/${encodeURIComponent(runId)}/stop`, undefined, { idempotent: true }),
       "exa_agent_stop");
   }
 
@@ -1193,6 +1168,7 @@ class ExaClient {
 // ---------------------------------------------------------------------------
 interface ExaSearchArgs {
   query: string;
+  decisions?: object;
   numResults?: number;
   category?: string;
   searchType?: string;
@@ -1254,6 +1230,7 @@ interface ExaAnswerArgs {
 }
 interface ExaAgentArgs {
   query: string;
+  browse?: boolean;
   effort?: string;
   systemPrompt?: string;
   outputSchema?: object;
@@ -1316,11 +1293,12 @@ const exaSearchTool: Tool = {
     "freshness/summary/synthesis), auto=balanced default ($7/1k), deep=multi-step " +
     "synthesis; instant/fast/deep-reasoning are legacy. Also category, published " +
     "dates, domains, userLocation (country or lat/long), objective, dynamic " +
-    "highlights, and snapshotAsOf. Returns up to 10 results by default.",
+    "highlights, decisions and snapshotAsOf. Returns up to 10 results by default.",
   inputSchema: {
     type: "object",
     properties: {
       query: { type: "string", description: "Search query" },
+      decisions: decisionsSchema,
       numResults: { type: "number", description: "Max results to return, 1-100 (default: 10)" },
       searchType: {
         type: "string",
@@ -1410,21 +1388,8 @@ const exaSearchTool: Tool = {
         type: "number",
         description: "Cap highlight text per URL, 1-1000000. Not compatible with highlightsDynamic.",
       },
-      highlightsDynamic: {
-        type: "boolean",
-        description:
-          "Dynamic Highlights: one shared context budget across the result set " +
-          "(default: false). Sends Exa-Beta dynamic-highlights-2026-08-28. Not " +
-          "compatible with highlightsMaxCharacters.",
-      },
-      highlightsVerbosity: {
-        type: "string",
-        enum: ["low", "medium", "high"],
-        description:
-          "Highlight length preset (low|medium|high). With highlightsDynamic the " +
-          "budget is shared. Requires the dynamic-highlights beta header, sent " +
-          "automatically. Not compatible with highlightsMaxCharacters.",
-      },
+      highlightsDynamic: { deprecated: true, type: "boolean", description: "Legacy flag. Use withHighlights." },
+      highlightsVerbosity: { deprecated: true, type: "string", enum: ["low", "medium", "high"], description: "Legacy preset. Prefer highlightsMaxCharacters." },
       withText: { type: "boolean", description: "Return full page text (default: false)" },
       textMaxCharacters: { type: "number", description: "Cap page text at N characters, 1-1000000 (with withText)" },
       maxAgeHours: {
@@ -1483,14 +1448,14 @@ const exaFetchTool: Tool = {
       withHighlights: { type: "boolean", description: "Return query-relevant highlights (default: false)" },
       highlightsQuery: { type: "string", description: "Focus highlights on this text" },
       highlightsMaxCharacters: { type: "number", description: "Cap highlight text per URL, 1-1000000. Not compatible with highlightsDynamic." },
-      highlightsDynamic: {
+      highlightsDynamic: { deprecated: true,
         type: "boolean",
-        description: "Dynamic Highlights across the fetched pages (default: false). Sends the dynamic-highlights beta header.",
+        description: "Legacy. Use withHighlights for automatic excerpt selection.",
       },
-      highlightsVerbosity: {
+      highlightsVerbosity: { deprecated: true,
         type: "string",
         enum: ["low", "medium", "high"],
-        description: "Highlight length preset (low|medium|high). Sends the dynamic-highlights beta header.",
+        description: "Legacy. Use highlightsMaxCharacters for an explicit cap.",
       },
       withSummary: { type: "boolean", description: "Return a page summary (default: false)" },
       summaryQuery: { type: "string", description: "Focus the summary on this text (with withSummary)" },
@@ -1567,11 +1532,12 @@ const exaAgentTool: Tool = {
     properties: {
       query: { type: "string", description: "The research task / question (required)" },
       effort: {
-        type: "string",
-        description:
-          "Reasoning effort: minimal | low | medium | high | xhigh | ultra " +
-          "(highest OpenAPI tier) | auto (default: auto). max remains for the " +
-          "graceful-stop beta.",
+        type: "string", enum: [...AGENT_EFFORTS],
+        description: "Reasoning effort (default: auto). Browser use requires auto or ultra.",
+      },
+      browse: {
+        type: "boolean", default: false,
+        description: "Allow browser interaction with dynamic sites on auto or ultra. Spend is included in total cost.",
       },
       systemPrompt: {
         type: "string",
@@ -1586,7 +1552,7 @@ const exaAgentTool: Tool = {
         minimum: 1,
         maximum: 100,
         description:
-          "Per-run spending cap in USD, 1-100. Applies only to effort auto and ultra. (default: $5 on auto, $20 on ultra)",
+          "USD cap from 1 to 100. On fixed efforts this limits only contact enrichment. Defaults to $5 on auto, $20 on ultra.",
       },
       maxDurationSeconds: {
         type: "integer",
@@ -1596,8 +1562,8 @@ const exaAgentTool: Tool = {
           "Soft wall-clock cap in seconds, 300-10800 (5 minutes to 3 hours). Applies only to effort ultra. The run stops new work and returns what it has, stopReason time_limit_reached.",
       },
       timeout: {
-        type: "number",
-        description: "Max seconds to wait for the run to finish. (default: 120)",
+        type: "number", exclusiveMinimum: 0,
+        description: "Seconds to wait, including creation (default: 120). Use exa_agent_get after a timeout.",
       },
       previousRunId: {
         type: "string",
@@ -1685,8 +1651,8 @@ const exaFindSimilarTool: Tool = {
       withHighlights: { type: "boolean", description: "Return highlights (default: false)" },
       highlightsQuery: { type: "string", description: "Guide which highlights are picked" },
       highlightsMaxCharacters: { type: "integer", minimum: 1, maximum: 1000000, description: "Cap on highlight text, 1..1000000" },
-      highlightsDynamic: { type: "boolean", description: "Dynamic Highlights across the similar pages (default: false)" },
-      highlightsVerbosity: { type: "string", enum: ["low", "medium", "high"], description: "Highlight length preset (low|medium|high)" },
+      highlightsDynamic: { deprecated: true, type: "boolean", description: "Dynamic Highlights across the similar pages (default: false)" },
+      highlightsVerbosity: { deprecated: true, type: "string", enum: ["low", "medium", "high"], description: "Highlight length preset (low|medium|high)" },
       snapshotAsOf: { type: "string", description: "Stored page as of this ISO date or date-time" },
       maxAgeHours: { type: "number", description: "Max cached-content age in hours, -1..720" },
     },
@@ -1697,7 +1663,7 @@ const exaFindSimilarTool: Tool = {
 const searchSchemaProps = (): NonNullable<NonNullable<Tool["inputSchema"]>["properties"]> =>
   (exaSearchTool.inputSchema as { properties: NonNullable<NonNullable<Tool["inputSchema"]>["properties"]> }).properties;
 const LITE_SCHEMA_KEYS = [
-  "query", "numResults", "category", "objective", "userIdentifier", "userLocation",
+  "query", "numResults", "category", "objective", "userIdentifier", "userLocation", "decisions",
   "moderation", "compliance", "includeDomains", "excludeDomains",
   "startPublishedDate", "endPublishedDate",
   "withHighlights", "highlightsQuery", "highlightsMaxCharacters", "highlightsDynamic",
@@ -1802,23 +1768,11 @@ const exaAgentCancelTool: Tool = {
 
 const exaAgentStopTool: Tool = {
   name: "exa_agent_stop",
-  description:
-    "Stops a running Exa agent run at the next safe checkpoint, keeping any " +
-    "partial output already produced (distinct from cancel, which discards). " +
-    "Use to save a useful-but-incomplete result. Graceful stop is only supported " +
-    "for effort=max runs — the API 400s for lower-effort or already-terminal runs " +
-    "(use cancel instead). Idempotent.",
+  description: "Complete high, xhigh or ultra early and keep partial results. Terminal runs are returned unchanged.",
   inputSchema: {
     type: "object",
     properties: {
       runId: { type: "string", description: "The agent run id (agent_run_...)" },
-      reason: {
-        type: "string",
-        enum: AGENT_STOP_REASONS as unknown as string[],
-        description:
-          "Stop reason: schema_satisfied | budget_reached | stopped | error | " +
-          "cancelled. (default: stopped)",
-      },
     },
     required: ["runId"],
   },
@@ -2852,7 +2806,7 @@ Core search (5 tools):
 Agent research, incl. chained runs (7 tools):
 - exa_agent: run a research task; continue a prior run via previousRunId (its
   id) for chained/progressive refinement; feed records via data / exclusion;
-  draw from Exa Connect providers via dataSources
+  draw from Exa Connect providers via dataSources. Use browse only on auto or ultra when browser interaction is needed.
 - exa_agent_get / exa_agent_list: inspect a run's status/cost/output or find a
   run id to chain onto (use when exa_agent timed out)
 - exa_agent_events: the ordered tool-call/reasoning stream (debug or stream progress)
@@ -2912,11 +2866,12 @@ Best practices:
   request diagnostics. exa_search_lite exposes only lite parameters;
   exa_fetch_snapshot pins snapshotAsOf; exa_search_near requires userLocation
   (country code or lat/long).
-- exa_agent budget: maxCostDollars (1-100) on auto and ultra; maxDurationSeconds
-  (300-10800) on ultra only. Every tool accepts requestTimeout (seconds). A
-  cancelled MCP request aborts the in-flight fetch.
-- highlightsDynamic shares one context budget across results (beta header is
-  sent automatically). snapshotAsOf pins a stored page.
+- maxCostDollars caps metered runs or limits contact enrichment on fixed efforts.
+  maxDurationSeconds is ultra-only. After a timeout, use exa_agent_get with the runId.
+- withHighlights requests automatic excerpts. Use highlightsMaxCharacters for a cap.
+- snapshotAsOf pins a page. Use auto or lite and omit freshness and subpages.
+- decisions.questions asks named questions about the results. Keep refusal answers separate.
+- requestTimeout limits each HTTP call. Cancelling an MCP request aborts the local fetch.
 - Request only what you use — withText / withHighlights / withSummary each add
   cost
 - Clean up what you create: websets, batches, monitors, imports, webhooks all
@@ -3060,12 +3015,16 @@ function pickObjective(args: any, tool: string): string | undefined {
 }
 
 function pickSnapshotAsOf(args: any, tool: string): string | undefined {
-  const v = pick(args, "snapshotAsOf", "string");
-  if (v === undefined) return undefined;
-  if (!/^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?)?$/.test(v)) {
-    throw new ExaApiError(
-      `Tool ${tool}: snapshotAsOf must be an ISO date (YYYY-MM-DD) or date-time`, "bad_request");
+  const v = args.snapshotAsOf;
+  if (v === undefined) return;
+  const iso = /^(\d{4})-(\d\d)-(\d\d)(?:T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)?)?$/;
+  const parts = typeof v === "string" && iso.exec(v);
+  if (!parts || parts[1] === "0000" || !Number.isFinite(Date.parse(v)) ||
+      new Date(v.slice(0, 10)).toISOString().slice(0, 10) !== v.slice(0, 10)) {
+    throw new ExaApiError(tool + ": snapshotAsOf must be a valid ISO date or date-time", "bad_request");
   }
+  rejectBanned(args, ["maxAgeHours", "livecrawl", "livecrawlTimeout", "subpages", "subpageTarget"],
+    tool, "Snapshot cannot fetch live pages or expand subpages.");
   return v;
 }
 
@@ -3125,7 +3084,7 @@ function assertLiteSearch(body: any): void {
   if (bad.length) {
     throw new ExaApiError(
       `search type 'lite' rejects ${bad.join(", ")}. It accepts query, objective, userIdentifier, ` +
-      `category, numResults, contents.highlights, contents.text, contents.snapshotAsOf, userLocation, ` +
+      `category, numResults, decisions, contents.highlights, contents.text, contents.snapshotAsOf, userLocation, ` +
       `includeDomains, excludeDomains, published dates, moderation, and compliance. Use searchType 'auto' ` +
       `for summary, freshness, or synthesis.`,
       "bad_request");
@@ -3134,8 +3093,10 @@ function assertLiteSearch(body: any): void {
 
 function renderNotices(data: any): string {
   const notices = Array.isArray(data?.notices) ? data.notices : [];
-  if (!notices.length) return "";
-  const lines = notices.map((n: any) => `- ${n?.code ?? "NOTICE"}: ${n?.message ?? ""}`);
+  const ignored = (data?.warnings ?? []).filter((w: any) =>
+    w?.code === "IGNORED_FIELD" && /(?:start|end)PublishedDate/.test(String(w.path)));
+  if (!notices.length && !ignored.length) return "";
+  const lines = [...notices, ...ignored].map((n: any) => `- ${n?.code ?? "NOTICE"}: ${n?.message ?? ""}`);
   return `\n\n--- notices ---\n${lines.join("\n")}`;
 }
 
@@ -3156,42 +3117,11 @@ function pickEnum(args: any, key: string, allowed: readonly string[], tool: stri
   return v;
 }
 
-function pickRequestTimeoutMs(args: any, tool: string): number | undefined {
-  const v = args?.requestTimeout;
-  if (v === undefined || v === null || v === "") return undefined;
-  if (typeof v !== "number" || !Number.isFinite(v) || v < 0.05 || v > 600) {
-    throw new ExaApiError(
-      `Tool ${tool}: 'requestTimeout' must be seconds between 0.05 and 600 (got ${v})`, "bad_request");
-  }
-  return Math.round(v * 1000);
-}
-
 function rejectBanned(args: any, keys: readonly string[], tool: string, why: string): void {
   const hit = keys.filter((k) => args?.[k] !== undefined && args?.[k] !== null && args?.[k] !== "");
   if (hit.length) {
     throw new ExaApiError(`${tool} rejects ${hit.join(", ")}. ${why}`, "bad_request");
   }
-}
-
-const REQUEST_TIMEOUT_PROPERTY = {
-  type: "number" as const,
-  minimum: 0.05,
-  maximum: 600,
-  description:
-    "Per-call HTTP timeout in seconds (default: the endpoint's own). A cancelled MCP request aborts the in-flight fetch.",
-};
-
-function expose(tool: Tool): Tool {
-  const schema = tool.inputSchema;
-  if (!schema || schema.type !== "object") return tool;
-  return {
-    ...tool,
-    inputSchema: {
-      ...schema,
-      type: "object",
-      properties: { ...(schema.properties ?? {}), requestTimeout: REQUEST_TIMEOUT_PROPERTY },
-    },
-  };
 }
 
 function pickIntInRange(args: any, key: string, min: number, max: number, tool: string): number | undefined {
@@ -3265,9 +3195,15 @@ function renderContents(data: any): string {
 
 // Compact rendering of an agent run snapshot: status, stop reason, cost,
 // output text (capped), and deduplicated source citations.
+function agentCost(run: any): string {
+  const dollars = run?.costDollars;
+  const cost = dollars?.total != null ? ` · cost $${Number(dollars.total).toFixed(4)}` : "";
+  return cost + (dollars?.browse != null ? ` (includes $${Number(dollars.browse).toFixed(4)} browsing)` : "");
+}
+
 function renderAgentRun(run: any): string {
   if (!run || typeof run !== "object") return "No run data.";
-  const cost = run?.costDollars?.total != null ? ` · cost $${Number(run.costDollars.total).toFixed(4)}` : "";
+  const cost = agentCost(run);
   const stop = run?.stopReason ? ` · stop: ${run.stopReason}` : "";
   const text = typeof run?.output?.text === "string" ? run.output.text : (run?.output?.text ? JSON.stringify(run.output.text) : "");
   const cap = 4000;
@@ -3372,7 +3308,10 @@ function collectSearchArgs(args: any, tool: string, forcedType?: string): ExaSea
   if (compliance && compliance !== "hipaa") {
     throw new ExaApiError(`${tool}: compliance must be 'hipaa'`, "bad_request");
   }
+  const problem = decisionsError(args.decisions, compliance);
+  if (problem) throw new ExaApiError(problem, "bad_request");
   const a: ExaSearchArgs = {
+    decisions: args.decisions,
     query: requiredStr(args, "query", tool),
     numResults: pickIntInRange(args, "numResults", 1, 100, tool),
     category: pick(args, "category", "string"),
@@ -3404,6 +3343,9 @@ function collectSearchArgs(args: any, tool: string, forcedType?: string): ExaSea
     snapshotAsOf: pickSnapshotAsOf(args, tool),
     outputSchema: pick(args, "outputSchema", "object"),
   };
+  if (a.snapshotAsOf && (a.searchType === "deep" || a.searchType === "deep-reasoning")) {
+    throw new ExaApiError("Snapshot requires auto or lite instead of deep search.", "bad_request");
+  }
   checkEntityCategoryCompatibility(a.category, a.startPublishedDate, a.endPublishedDate, a.excludeDomains, tool);
   return a;
 }
@@ -3425,12 +3367,14 @@ function searchToolResult(data: any, meta: ApiMetricsMeta) {
     answer = `\n\n--- synthesized answer ---\n${typeof data.output.content === "string"
       ? data.output.content : JSON.stringify(data.output.content)}`;
   }
+  if (data?.decisions) answer += "\n\n--- decisions ---\n" + JSON.stringify(data.decisions);
   return toolResult(
     `Found ${results.length} result(s):\n${lines.join("\n")}${answer}${renderNotices(data)}`,
     {
       ...meta,
       raw: data,
       costDollars: data?.costDollars,
+      ...(data?.decisions ? { decisions: data.decisions } : {}),
       warnings: data?.warnings ?? [],
       notices: data?.notices ?? [],
     },
@@ -3441,7 +3385,7 @@ function buildServer(apiKey: string): Server {
   const client = new ExaClient(apiKey);
 
   const server = new Server(
-    { name: "exa-mcp-server", version: "1.2.0" },
+    { name: "exa-mcp-server", version: "1.3.1" },
     {
       capabilities: {
         prompts: {},
@@ -3555,7 +3499,7 @@ function buildServer(apiKey: string): Server {
       if (ctx.mcpReq.signal.aborted) {
         throw new ExaApiError("Exa request cancelled.", "cancelled", 499);
       }
-      const timeoutMs = pickRequestTimeoutMs(args, name);
+      const timeoutMs = pickRequestTimeoutMs(args, name, ExaApiError);
       return await callControl.run({ signal: ctx.mcpReq.signal, timeoutMs }, async () => {
       switch (name) {
         case "exa_search": {
@@ -3656,14 +3600,22 @@ function buildServer(apiKey: string): Server {
         }
         case "exa_agent": {
           const effort = pickEnum(args, "effort", AGENT_EFFORTS, "exa_agent");
-          const maxCostDollars = pickIntInRange(args, "maxCostDollars", 1, 100, "exa_agent");
+          const { timeout, maxCostDollars, browse } = args;
+          if (timeout !== undefined && (typeof timeout !== "number" || !Number.isFinite(timeout) || timeout <= 0)) {
+            throw new ExaApiError("Agent timeout must be a positive finite number.", "bad_request");
+          }
+          if (maxCostDollars !== undefined && (typeof maxCostDollars !== "number" ||
+              !Number.isFinite(maxCostDollars) || maxCostDollars < 1 || maxCostDollars > 100)) {
+            throw new ExaApiError("maxCostDollars must be a number from 1 to 100.", "bad_request");
+          }
           const maxDurationSeconds = pickIntInRange(args, "maxDurationSeconds", 300, 10800, "exa_agent");
           const resolvedEffort = effort ?? "auto";
           if (maxDurationSeconds !== undefined && resolvedEffort !== "ultra") {
             throw new ExaApiError("exa_agent: maxDurationSeconds applies only to effort ultra.", "bad_request");
           }
-          if (maxCostDollars !== undefined && resolvedEffort !== "auto" && resolvedEffort !== "ultra") {
-            throw new ExaApiError("exa_agent: maxCostDollars applies only to effort auto and ultra.", "bad_request");
+          if (browse !== undefined && (typeof browse !== "boolean" ||
+              (browse && resolvedEffort !== "auto" && resolvedEffort !== "ultra"))) {
+            throw new ExaApiError("browse must be boolean and requires auto or ultra when enabled.", "bad_request");
           }
           const a: ExaAgentArgs = {
             query: requiredStr(args, "query", "exa_agent"),
@@ -3672,7 +3624,7 @@ function buildServer(apiKey: string): Server {
             outputSchema: pick(args, "outputSchema", "object"),
             maxCostDollars,
             maxDurationSeconds,
-            timeout: pick(args, "timeout", "number"),
+            timeout, browse,
             previousRunId: pick(args, "previousRunId", "string"),
             metadata: pick(args, "metadata", "object"),
             data: pick(args, "data", "array"),
@@ -3687,8 +3639,8 @@ function buildServer(apiKey: string): Server {
           const srcLines = [...cites.entries()].map(([u, t], i) => `  ${i + 1}. ${t} — ${u}`).join("\n");
           const structured = run?.output?.structured ? `\n\nStructured:\n${JSON.stringify(run.output.structured, null, 2)}\n` : "";
           return toolResult(
-            `Agent run ${run?.id} (${run?.status})${run?.costDollars?.total ? ` · cost $${run.costDollars.total.toFixed(4)}` : ""}\n\n${run?.output?.text ?? ""}${structured}\nSources:\n${srcLines}`,
-            { ...meta, raw: run },
+            `Agent run ${run?.id} (${run?.status})${agentCost(run)}\n\n${run?.output?.text ?? ""}${structured}\nSources:\n${srcLines}`,
+            { ...meta, raw: run, costDollars: run?.costDollars },
           );
         }
         case "exa_find_similar": {
@@ -3727,7 +3679,7 @@ function buildServer(apiKey: string): Server {
           const run = await client.agentGet(runId);
           return toolResult(
             renderAgentRun(run),
-            { ...meta, raw: run },
+            { ...meta, raw: run, costDollars: run?.costDollars },
           );
         }
         case "exa_agent_list": {
@@ -3757,12 +3709,8 @@ function buildServer(apiKey: string): Server {
         }
         case "exa_agent_stop": {
           const runId = requiredStr(args, "runId", "exa_agent_stop");
-          const reason = pick(args, "reason", "string") ?? "stopped";
-          const run = await client.agentStop(runId, reason);
-          return toolResult(
-            `Stop (${reason}) applied to ${runId}${run?.status ? ` (status: ${run.status})` : ""}. Partial output retained.`,
-            { ...meta, raw: run },
-          );
+          const run = await client.agentStop(runId);
+          return toolResult(renderAgentRun(run), { ...meta, raw: run, costDollars: run?.costDollars });
         }
         case "exa_agent_events": {
           const runId = requiredStr(args, "runId", "exa_agent_events");
@@ -4463,12 +4411,16 @@ function buildServer(apiKey: string): Server {
         ? error.message
         : (error instanceof Error ? error.message : String(error));
       const category = error instanceof ExaApiError ? error.category : "error";
+      const retry = error instanceof ExaApiError && error.retryAfterSeconds !== undefined
+        ? { retryAfterSeconds: error.retryAfterSeconds } : {};
       console.error("Error executing tool:", error);
       // Spec-compliant tool error: isError plus the bag on structuredContent
       // and content[0]._meta (category, apiMetrics).
+      const recovery = error instanceof ExaApiError && error.runId
+        ? { runId: error.runId, lastStatus: error.lastStatus } : {};
       return toolResult(
-        JSON.stringify({ error: message, category }, null, 2),
-        { error: true, category, ...meta },
+        JSON.stringify({ error: message, category, ...retry, ...recovery }, null, 2),
+        { error: true, category, ...retry, ...recovery, ...meta },
         true,
       );
     }
@@ -4478,7 +4430,7 @@ function buildServer(apiKey: string): Server {
 }
 
 function main(): void {
-  const apiKey = process.env.EXA_API_KEY;
+  const apiKey = process.env.EXA_API_KEY?.trim();
   if (!apiKey) {
     console.error("EXA_API_KEY environment variable is required");
     process.exit(1);

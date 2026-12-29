@@ -34,9 +34,12 @@
 // No credentials are ever printed.
 // ---------------------------------------------------------------------------
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { Server, type Tool } from "@modelcontextprotocol/server";
+import { expose, pickRequestTimeoutMs, readResponse, usableKey } from "./transport.js";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
 
+const callControl = new AsyncLocalStorage<{ signal: AbortSignal; timeoutMs?: number }>();
 const API_BASE = "https://api.search.brave.com";
 
 // Authoritative enums (live-verified against the API + the public client).
@@ -72,6 +75,8 @@ class RateLimiter {
   private lifetimeRequests = 0; // total attempts ever (not pruned by the hourly window)
 
   async enqueue<T>(fn: () => Promise<T>, operation?: string): Promise<T> {
+    // The queue may be drained by a different caller.
+    const control = callControl.getStore();
     const queuePosition = this.queue.length;
     // stdout is the JSON-RPC framing channel for a stdio MCP server — log to
     // stderr (console.error) or the line reader chokes on every API call.
@@ -81,7 +86,7 @@ class RateLimiter {
         this.lifetimeRequests++; // count every attempt, success or failure
         const startedAt = Date.now(); // flight start — excludes queue wait
         try {
-          const result = await fn();
+          const result = control ? await callControl.run(control, fn) : await fn();
           resolve(result);
         } catch (error) {
           console.error(`[Brave API] Error in request${operation ? ` for ${operation}` : ""}: `, error);
@@ -143,7 +148,8 @@ class RateLimiter {
 // Error type: classified with an actionable category.
 // ---------------------------------------------------------------------------
 class BraveApiError extends Error {
-  constructor(message: string, public readonly category: string, public readonly status?: number) {
+  constructor(message: string, public readonly category: string, public readonly status?: number,
+              public readonly retryAfterSeconds?: number) {
     super(message);
     this.name = "BraveApiError";
   }
@@ -181,15 +187,13 @@ class BraveClient {
       if (Array.isArray(v)) { for (const item of v) url.searchParams.append(k, String(item)); }
       else url.searchParams.set(k, String(v));
     }
-    const resp = await fetch(url.toString(), {
+    if (!usableKey(this.apiKey)) throw new BraveApiError("Configure BRAVE_SEARCH_API_KEY before searching.", "auth");
+    const control = callControl.getStore();
+    const { resp, data, text } = await readResponse(url.toString(), {
       method: "GET",
       headers: { "X-Subscription-Token": this.apiKey, "Accept": "application/json" },
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    const text = await resp.text();
-    let data: any = undefined;
-    if (text) { try { data = JSON.parse(text); } catch { data = undefined; } }
-    if (resp.ok) return data ?? {};
+    }, control?.timeoutMs ?? timeoutMs, control?.signal, BraveApiError);
+    if (resp.ok) return data;
     let detail = data ?? text.slice(0, 400);
     // Brave signals auth via a top-level `error` object with a `code`. The
     // `error` field is normally an object but some upstream/CDN shapes carry it
@@ -212,23 +216,20 @@ class BraveClient {
       throw new BraveApiError(
         `Brave endpoint ${path} is not enabled on the current plan ` +
         `(OPTION_NOT_IN_PLAN). This key lacks that add-on; it is not a request bug. Detail: ${msg}`,
-        "plan", 400);
+        "plan", resp.status);
     }
-    if (resp.status === 401 || code === "SUBSCRIPTION_TOKEN_INVALID" || meta.component === "authentication") {
+    if (resp.status === 401 || resp.status === 403 || code === "SUBSCRIPTION_TOKEN_INVALID" || meta.component === "authentication") {
       throw new BraveApiError(
         `Brave API key rejected (${resp.status}). Check BRAVE_SEARCH_API_KEY. Detail: ${msg}`, "auth", resp.status);
     }
-    if (resp.status === 422 && (code === "VALIDATION" || Array.isArray(meta.errors))) {
-      throw new BraveApiError(`Brave rejected the request (422): invalid params. Detail: ${msg}`, "bad_request", 422);
-    }
-    if (code && resp.status >= 400) {
-      throw new BraveApiError(`Brave error ${code} (${resp.status}): ${msg}`, "api", resp.status);
-    }
-    if (resp.status === 429) {
-      throw new BraveApiError(`Brave rate limit hit (429). Slow down and retry. Detail: ${msg}`, "rate_limit", 429);
+    if (resp.status === 422 || code === "VALIDATION") {
+      throw new BraveApiError(`Brave rejected the request (${resp.status}): invalid params. Detail: ${msg}`, "bad_request", resp.status);
     }
     if (resp.status >= 500) {
       throw new BraveApiError(`Brave server error (${resp.status}) on ${path}.`, "server", resp.status);
+    }
+    if (code && resp.status >= 400) {
+      throw new BraveApiError(`Brave error ${code} (${resp.status}): ${msg}`, "api", resp.status);
     }
     throw new BraveApiError(`Brave endpoint ${path} returned ${resp.status}. Detail: ${msg}`, "http", resp.status);
   }
@@ -914,7 +915,7 @@ function buildServer(apiKey: string): Server {
   const client = new BraveClient(apiKey);
 
   const server = new Server(
-    { name: "brave-search-mcp-server", version: "1.2.0" },
+    { name: "brave-search-mcp-server", version: "1.3.0" },
     {
       capabilities: {
         prompts: {},
@@ -937,7 +938,7 @@ function buildServer(apiKey: string): Server {
   };
 
   // Read resources
-  server.setRequestHandler("resources/read", async (request) => {
+  server.setRequestHandler("resources/read", async (request, ctx) => {
     const uri = request.params.uri;
     if (uri === "brave-about:") {
       return {
@@ -949,7 +950,7 @@ function buildServer(apiKey: string): Server {
             baseUrl: API_BASE,
             authHeader: "X-Subscription-Token",
             keyEnvVars: ["BRAVE_SEARCH_API_KEY", "BRAVE_API_KEY"],
-            keyConfigured: true,
+            keyConfigured: Boolean(usableKey(apiKey)),
             endpoints: ENDPOINT_CATALOG,
             notes: "Brave free plan is capped by the month. The server throttles toward an hourly budget to avoid bursts.",
           }, null, 2),
@@ -957,7 +958,7 @@ function buildServer(apiKey: string): Server {
       };
     }
     if (uri === "brave-status:") {
-      const data = await client.status();
+      const data = await callControl.run({ signal: ctx.mcpReq.signal }, () => client.status());
       const web = (data?.web?.results ?? []).length;
       return {
         contents: [{
@@ -993,7 +994,7 @@ function buildServer(apiKey: string): Server {
       braveImageSearchTool, bravePlaceSearchTool, bravePoisTool, bravePoiDescriptionsTool,
       braveRichSearchTool,
       braveLlmContextTool, braveSuggestTool, braveSpellcheckTool,
-    ],
+    ].map(expose),
   }));
 
   server.setRequestHandler("prompts/list", async () => ({
@@ -1031,10 +1032,12 @@ function buildServer(apiKey: string): Server {
     }).join("\n");
   };
 
-  server.setRequestHandler("tools/call", async (request) => {
+  server.setRequestHandler("tools/call", async (request, ctx) => {
     const { name, arguments: args = {} } = request.params;
     const meta = metricsMeta();
     try {
+      const timeoutMs = pickRequestTimeoutMs(args, name, BraveApiError);
+      return await callControl.run({ signal: ctx.mcpReq.signal, timeoutMs }, async () => {
       switch (name) {
         case "brave_web_search": {
           const a: BraveSearchArgs = {
@@ -1366,15 +1369,18 @@ function buildServer(apiKey: string): Server {
         default:
           throw new Error(`Unknown tool: ${name}`);
       }
+      });
     } catch (error) {
       const message = error instanceof BraveApiError ? error.message : (error instanceof Error ? error.message : String(error));
       const category = error instanceof BraveApiError ? error.category : "error";
+      const retry = error instanceof BraveApiError && error.retryAfterSeconds !== undefined
+        ? { retryAfterSeconds: error.retryAfterSeconds } : {};
       console.error("Error executing tool:", error);
       // Spec-compliant tool error: isError plus the bag on structuredContent
       // and content[0]._meta (category, apiMetrics).
       return toolResult(
-        JSON.stringify({ error: message, category }, null, 2),
-        { error: true, category, ...meta },
+        JSON.stringify({ error: message, category, ...retry }, null, 2),
+        { error: true, category, ...retry, ...meta },
         true,
       );
     }
@@ -1384,7 +1390,9 @@ function buildServer(apiKey: string): Server {
 }
 
 function main(): void {
-  const apiKey = process.env.BRAVE_SEARCH_API_KEY || process.env.BRAVE_API_KEY;
+  const { BRAVE_SEARCH_API_KEY, BRAVE_API_KEY } = process.env;
+  const apiKey = usableKey(BRAVE_SEARCH_API_KEY) ?? usableKey(BRAVE_API_KEY)
+    ?? (BRAVE_SEARCH_API_KEY || BRAVE_API_KEY)?.trim();
   if (!apiKey) {
     console.error("BRAVE_SEARCH_API_KEY (or BRAVE_API_KEY) environment variable is required");
     process.exit(1);

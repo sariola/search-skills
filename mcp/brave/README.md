@@ -15,7 +15,9 @@ a server prompt, and `apiMetrics` attached to every tool response. Runs on Bun
 1. Create a Brave Search API key: <https://api-dashboard.search.brave.com/app/dashboard>
 
 2. Configure your MCP client. The server reads `BRAVE_SEARCH_API_KEY`
-   (or `BRAVE_API_KEY`) from the environment (or a `.env` file next to the server).
+   (or `BRAVE_API_KEY`) from the launch environment.
+   Restart the server after rotating keys. Unexpanded `$VARIABLE` placeholders
+   cause an `auth` error before a search leaves the process.
 
    Claude Desktop (`~/Library/Application Support/Claude/claude_desktop_config.json`):
 
@@ -131,9 +133,13 @@ bun probe.mjs        # deeper: web extra snippets, freshness, image filters,
 - Rate limiting: the client serializes all API calls and throttles toward a
   conservative hourly budget (Brave's free plan is capped by the *month*); each
   tool response carries `apiMetrics` on `structuredContent` and `content[0]._meta`.
-- Auth errors: a 401 or an `error.code = SUBSCRIPTION_TOKEN_INVALID` body is
-  surfaced as `category: "auth"`; a 422 validation error as `"bad_request"`;
-  429 as `"rate_limit"`.
+- Every tool accepts `requestTimeout` (0.05–600 seconds per HTTP request).
+  The deadline includes reading the response body. An MCP cancellation
+  (`notifications/cancelled`) aborts the in-flight fetch.
+- A 429 returns `rate_limit` without replaying the request. When the provider
+  sends `Retry-After`, wait the indicated `retryAfterSeconds` before retrying.
+- Authentication failures return `auth`. A missing add-on returns `plan`,
+  and a rejected parameter returns `bad_request`.
 - Client-side validation: enum-like args (`freshness`, `safeSearch`, image
   `property`/`searchType`/`unit`, place `units`) and range args (`count`,
   `offset`) are checked before the wire call, so a bad value returns a

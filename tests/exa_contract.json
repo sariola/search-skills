@@ -1,0 +1,23 @@
+{
+  "decisions": {
+    "decisionPrompt": "Use the documentation.",
+    "questions": {
+      "valid": {"type":"noul","instructions":"Is the project public?"},
+      "language": {"type":"choice","instructions":"Which language?","criteria":{"py":"Python","ts":"TypeScript"}},
+      "fit": {"type":"score","instructions":"Rate the match.","criteria":["Low","High"]},
+      "unknown": {"type":"noul","instructions":"Does it have more than 50 users?"}
+    }
+  },
+  "response": {
+    "results": [{"url":"https://example.com","title":"Project"}],
+    "decisions": {"answers":{
+      "valid":{"type":"noul","noul":0.95},
+      "language":{"type":"choice","choice":"py","probabilities":{"py":0.7,"ts":0.3},"confidence":0.6},
+      "fit":{"type":"score","score":0.9,"legend":{"0":"Low","1":"High"},"probabilities":{"0":0.1,"1":0.9},"confidence":0.85},
+      "unknown":{"type":"refusal"}
+    }}
+  },
+  "completed": {"id":"r","status":"completed","costDollars":{"total":0.9,"browse":0.25},"output":{"text":"ok"}},
+  "invalidDates":["2026-02-29","2026-04-31","2026-13-07","2026-12-01T25:00:00Z","2026-02-02T12:06:00+05:95"],
+  "invalidQuestions":[{},{"bad key":{"type":"noul","instructions":"why?"}},{"x":{"type":"unknown","instructions":"?"}},{"x":{"type":"choice","criteria":{"a":"option"},"instructions":"?"}},{"x":{"type":"noul","criteria":{"false":"no"},"instructions":"?"}},{"x":{"type":"score","criteria":["a", " "],"instructions":"?"}}]
+}

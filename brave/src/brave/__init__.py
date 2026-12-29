@@ -21,6 +21,12 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from email.utils import parsedate_to_datetime
 
+from ._http_utils import (
+    MAX_RETRY_WAIT as _MAX_RETRY_WAIT,
+    retry_after_seconds as _retry_after_seconds,
+    seek_api_key as _seek_api_key,
+)
+
 _ENGINE_LIMITS = httpx.Limits(max_connections=16, max_keepalive_connections=8)
 # Hard ceiling on parallel in-flight = the keep-alive connection pool. A worker
 # beyond this would only block on a connection, so it buys nothing.
@@ -67,24 +73,6 @@ def _pool() -> ThreadPoolExecutor:
                 _WORKERS = ThreadPoolExecutor(
                     max_workers=_POOL_MAX, thread_name_prefix="brave")
     return _WORKERS
-
-
-def _retry_after_seconds(resp, fallback: float) -> float:
-    """Honor Retry-After when present; otherwise the computed backoff."""
-    if resp is None:
-        return fallback
-    raw = (resp.headers.get("Retry-After") or resp.headers.get("retry-after") or "").strip()
-    if not raw:
-        return fallback
-    try:
-        return max(0.05, min(float(raw), 8.0))
-    except ValueError:
-        pass
-    try:
-        dt = parsedate_to_datetime(raw)
-        return max(0.05, min(dt.timestamp() - time.time(), 8.0))
-    except Exception:
-        return fallback
 
 
 def _fanout(jobs, *, concurrency: int = 8):
@@ -603,7 +591,7 @@ MODES = {
     "news": "Recent news articles; pair with freshness (pd/pw/pm/py or a date range).",
     "image": "Images with original-source URL and dimensions.",
     "video": "Videos with creator, duration and thumbnail.",
-    "local": "Local places (needs a key that supports it; else falls back to web).",
+    "local": "Local places. Web fallback is limited to unavailable endpoints.",
     "all": "One query across web + news + video, merged.",
 }
 
@@ -681,6 +669,7 @@ class BraveError(RuntimeError):
         super().__init__(message)
         self.category = category
         self.details = details
+        self.retry_after_seconds: float | None = None
 
     @property
     def is_auth(self) -> bool:
@@ -744,6 +733,8 @@ def _classify_response(path, status, body, timeout) -> "BraveError":
         elif code:
             category = "http"
             details = err.get("detail")
+    if status in (401, 403) and category != "plan":
+        category = "auth"
     if category is None and status == 422:
         category = "param"
     elif category is None and 500 <= status < 600:
@@ -766,97 +757,16 @@ def _classify_response(path, status, body, timeout) -> "BraveError":
     )
 
 
+_API_KEY_NAMES = ('BRAVE_SEARCH_API_KEY', 'BRAVE_API_KEY')
 
-_API_KEY_NAMES = ['BRAVE_API_KEY', 'BRAVE_SEARCH_API_KEY']
-_API_LABEL = "brave"
-_API_KEY_CACHE = {}
-
-def _seek_api_key(names=None):
-    from pathlib import Path
-    names = names or _API_KEY_NAMES
-    for n in names:
-        v = os.environ.get(n, "")
-        if v and not v.startswith("${"):
-            return v
-    home = Path.home()
-    files = []
-    pe = os.environ.get("PRIME_DOTENV", "")
-    if pe:
-        files.append(Path(pe))
-    files += [
-        home / ".prime" / "agent" / ".env",
-        home / ".prime" / ".env",
-        home / ".config" / "prime" / "env",
-        home / ".env",
-    ]
-    try:
-        from dotenv import dotenv_values
-        for p in files:
-            if p.exists() and p.is_file():
-                d = dotenv_values(str(p))
-                for n in names:
-                    if d.get(n):
-                        return d[n].strip()
-    except Exception:
-        pass
-    stem = names[0].split("_")[0].lower()
-    key_files = [p for p in (
-        home / ".prime" / "agent" / "keys" / f"{stem}.key",
-        home / ".prime" / "agent" / "keys" / f"{names[0].lower()}.key",
-        home / ".prime" / "agent" / "keys" / "secrets.env",
-        home / ".prime" / "keys" / f"{stem}.env",
-        home / f".{stem}.env",
-    )] + files
-    for p in key_files:
-        v = _read_key_file(p, names)
-        if v:
-            return v
-    return ""
-
-def _read_key_file(path, names):
-    from pathlib import Path
-    try:
-        if not Path(path).is_file():
-            return None
-        raw = Path(path).read_text(errors="ignore")
-    except (OSError, TypeError):
-        return None
-    for line in raw.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        if "=" in line:
-            k, _, v = line.partition("=")
-            if k.strip() in names and v.strip():
-                return v.strip().strip("'\"")
-        elif len(line) >= 12 and "/" not in line and line not in names:
-            return line.strip().strip("'\"")
-    return None
 
 def _get_api_key():
-    """Resolve the Brave API key, caching a hit and re-validating on rotation.
-
-    The cache is invalidated whenever a candidate environment variable differs
-    from the cached key (detects rotation/removal without re-reading key
-    files). Raises a typed ``BraveError`` (category ``auth``) rather than a bare
-    ``RuntimeError`` when no key can be found.
-    """
-    label = _API_LABEL
-    cached = _API_KEY_CACHE.get(label)
-    if cached:
-        key = cached if isinstance(cached, str) else cached[0]
-        if all(os.environ.get(n, "") in ("", key) for n in _API_KEY_NAMES):
-            return key
     key = _seek_api_key(_API_KEY_NAMES)
     if not key:
         raise BraveError(
-            f"{label} search is not configured: no API key "
-            f"({', '.join(_API_KEY_NAMES)}) was found in the environment "
-            f"or any key file. Ask the user to run /login (choose {label}) "
-            f"or export {_API_KEY_NAMES[0]}; the skill picks it up automatically.",
-            category="auth",
+            "Missing Brave credential. Configure BRAVE_SEARCH_API_KEY or BRAVE_API_KEY in the caller's environment "
+            "or a provider key file.", category="auth"
         )
-    _API_KEY_CACHE[label] = key
     return key
 
 
@@ -890,13 +800,13 @@ def _request(path, params, timeout, *, fallback=None, retries=2, headers=None):
                 category="network",
             )
             if attempt <= (retries or 0):
-                time.sleep(_retry_after_seconds(resp, 0.6 * attempt))
+                time.sleep(0.6 * attempt)
                 continue
             raise error
         except httpx.HTTPError as e:
             error = BraveError(f"Brave HTTP error for '{path}': {e}", category="network")
             if attempt <= (retries or 0):
-                time.sleep(_retry_after_seconds(resp, 0.6 * attempt))
+                time.sleep(0.6 * attempt)
                 continue
             raise error
 
@@ -905,15 +815,17 @@ def _request(path, params, timeout, *, fallback=None, retries=2, headers=None):
                 data = resp.json()
             except Exception:
                 data = None
-            if isinstance(data, dict) or data is not None:
+            if isinstance(data, dict):
                 return data
-            # 200-but-unparseable is a server-side oddity; treat as transient.
+            # A malformed search result must not become an empty result set.
             error = BraveError(
-                f"Brave returned non-JSON 200 for '{path}' (q={params.get('q')})",
+                f"Brave expected a JSON object from '{path}' (HTTP 200)",
                 category="http",
             )
-            if attempt <= (retries or 0):
-                time.sleep(_retry_after_seconds(resp, 0.6 * attempt))
+            error.retry_after_seconds = _retry_after_seconds(resp)
+            delay = error.retry_after_seconds
+            if attempt <= (retries or 0) and (delay is None or delay <= _MAX_RETRY_WAIT):
+                time.sleep(max(0.05, delay) if delay is not None else 0.6 * attempt)
                 continue
             raise error
 
@@ -923,40 +835,29 @@ def _request(path, params, timeout, *, fallback=None, retries=2, headers=None):
             body = resp.json()
         except Exception:
             body = resp.text
-        err = _body_err(body)          # the `error` object, or {} (robust to a string)
-        meta = err.get("meta") if isinstance(err.get("meta"), dict) else {}
-        fast_fail = resp.status_code in (401, 403) or (
-            isinstance(body, dict) and (
-                err.get("code") == "SUBSCRIPTION_TOKEN_INVALID"
-                or (resp.status_code == 422 and err.get("code") == "VALIDATION")
-                or meta.get("component") == "authentication"
-            )
-        )
-        retryable = resp.status_code in (429, 500, 502, 503, 504)
-        if fallback and resp.status_code != 200 and (retryable or not fast_fail):
-            if _fallback_ok(path, params, headers, timeout, fallback, resp.status_code):
-                # Best-effort alternate endpoint (local->web). If it succeeds we
-                # return its data (tagged); if it *also* fails we surface the
-                # original request's classified error rather than returning None.
-                fb = _run_fallback(fallback, params, headers, timeout, path, resp.status_code)
-                if fb is not None:
-                    return fb
-        if fast_fail or not retryable:
-            raise _classify_response(path, resp.status_code, body, timeout)
         error = _classify_response(path, resp.status_code, body, timeout)
+        if error.category in ("auth", "param", "plan"):
+            raise error
+        error.retry_after_seconds = _retry_after_seconds(resp)
+        if error.retry_after_seconds is not None and error.retry_after_seconds > _MAX_RETRY_WAIT:
+            raise error
+        # A local quota response applies to this request. Do not spend another
+        # request immediately by switching endpoints or retrying without delay.
+        if fallback and error.retry_after_seconds is None and resp.status_code in (404, 500, 502, 503, 504):
+            fb = _run_fallback(fallback, params, headers, timeout, path, resp.status_code)
+            if fb is not None:
+                return fb
+        if resp.status_code not in (429, 500, 502, 503, 504):
+            raise error
         if attempt <= (retries or 0):
-            time.sleep(_retry_after_seconds(resp, 1.0 * attempt))
+            delay = error.retry_after_seconds
+            time.sleep(max(0.05, delay) if delay is not None else 1.0 * attempt)
             continue
         raise error
 
 
-def _fallback_ok(fallback, params, headers, timeout, path, status):
-    """Whether a fallback endpoint path is configured for this request."""
-    return bool(fallback)
-
-
 def _run_fallback(fallback, params, headers, timeout, path, source_status):
-    """Quietenly attempt the fallback endpoint; return its data tagged, or None."""
+    """Return a tagged alternative response or preserve the original error."""
     try:
         alt = _http().get(
             f"{DEFAULT_API_URL}{fallback}", params=params, headers=headers,
@@ -964,11 +865,17 @@ def _run_fallback(fallback, params, headers, timeout, path, source_status):
         )
     except Exception:
         return None
+    if alt.status_code == 429:
+        error = BraveError("Brave web fallback rate limited (429).", category="rate_limit")
+        error.retry_after_seconds = _retry_after_seconds(alt)
+        raise error
     if alt.status_code != 200:
         return None
     try:
         data = alt.json()
     except Exception:
+        return None
+    if not isinstance(data, dict):
         return None
     data.setdefault("_fallback", {"from": path, "to": fallback, "status": source_status})
     return data

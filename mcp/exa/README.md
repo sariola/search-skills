@@ -13,7 +13,9 @@ errors, JSON-Schema tool contracts, addressable resources, a server prompt, and
 1. Create an Exa API key: <https://dashboard.exa.ai/api-keys>
 
 2. Configure your MCP client (e.g. Claude Desktop, Claude Code). The server reads
-   `EXA_API_KEY` from the environment (or a `.env` file next to the server).
+   `EXA_API_KEY` from the launch environment.
+   Restart the server after rotating keys. Unexpanded `$VARIABLE` placeholders
+   cause an `auth` error before a search leaves the process.
 
    Claude Desktop (`~/Library/Application Support/Claude/claude_desktop_config.json`):
 
@@ -60,6 +62,10 @@ the right granular choice.
    - `objective` (max 4096), `userIdentifier` (1–64 `[A-Za-z0-9_-]`, no PII),
      `moderation`, `compliance` (`hipaa`), `systemPrompt`, `additionalQueries`
      (1–10, deep types only).
+   - `decisions.questions` takes 1–100 named `noul`, `choice` or `score` questions.
+     Read `structuredContent.decisions.answers`, including explicit refusals.
+     See [Decisions](https://exa.ai/docs/search/decisions) for criteria and limits.
+     `compliance: "hipaa"` excludes Decisions.
    - Per-result content: `withHighlights` (+ `highlightsQuery`,
      `highlightsMaxCharacters` 1–1000000, `highlightsDynamic`,
      `highlightsVerbosity` `low`/`medium`/`high`), `withText`
@@ -73,7 +79,7 @@ the right granular choice.
      rejects `excludeDomains`. `company` may use `excludeDomains`. The server
      rejects those combinations client-side.
    - Response `notices` are included in the tool text and the result bag.
-     `warnings` are logged and returned in the bag; do not feed them to a model.
+     Ignored publication dates also appear in the text output. All warnings remain in the response metadata.
 
 2. **`exa_fetch`** — deep-read URLs / document ids (`POST /contents`)
    - `urls` or `ids` (one required), `withText` (+ `textMaxCharacters` 1–1000000,
@@ -90,27 +96,30 @@ the right granular choice.
 
 4. **`exa_agent`** — full agentic research run (`POST /agent/runs`, polled)
    - Required: `query` (top-level, per `CreateAgentRunRequest`); optional
-     `effort` (`minimal`/`low`/`medium`/`high`/`xhigh`/`ultra`/`max`/`auto`),
-     `userIdentifier`,
-     `systemPrompt`, `outputSchema`, `maxCostDollars` (1–100, `auto` and `ultra`
-     only; default $5 on `auto`, $20 on `ultra`), `maxDurationSeconds`
-     (300–10800, `ultra` only), `timeout` (poll budget, default 120s). Requires
-     a plan that enables `/agent/runs`.
+     `effort` (`minimal`, `low`, `medium`, `high`, `xhigh`, `ultra`, or `auto`),
+     `userIdentifier`, `systemPrompt`, `outputSchema`, and `browse` (default false).
+     Browser use requires Auto or Ultra. Browser spend is included in the total.
+     `maxCostDollars` accepts 1–100 USD including fractional values and caps
+     contact enrichment only on fixed efforts. `maxDurationSeconds` is an
+     integer from 300 to 10800 on Ultra. `timeout` covers creation and polling
+     (default 120 seconds). On a polling error, pass `structuredContent.runId`
+     to `exa_agent_get`. Resubmission creates a new billable run.
+
+5. **`exa_agent_stop`** takes `runId` for High, Xhigh or Ultra and keeps partial
+   results. The service returns a terminal run unchanged.
 
 6. **`exa_search_lite`** — cached `/search` with `type=lite`. Only lite-compatible
    parameters are exposed (query, objective, location, domains, dates, highlights,
-   text, `snapshotAsOf`). Freshness, summary, and synthesis are rejected.
+   text, `snapshotAsOf`, `decisions`). Freshness, summary, and synthesis are rejected.
 
 7. **`exa_fetch_snapshot`** — stored `/contents` page. Required: `snapshotAsOf`
-   (YYYY-MM-DD or ISO date-time) plus `urls` or `ids`. Never live-fetches.
+   (YYYY-MM-DD or ISO date-time) plus `urls` or `ids`. Omit freshness, live crawl and
+   subpage options with any Snapshot request. Use Auto or Lite for search.
 
 8. **`exa_search_near`** — `/search` with required `userLocation` (2-letter
    country code, or `{country?, latitude, longitude}`). Same levers as `exa_search`.
 
-Every tool accepts `requestTimeout` (seconds, 0.05–600). A cancelled MCP
-request (`notifications/cancelled`) aborts the in-flight fetch.
-
-5. **`exa_find_similar`** — more-like-this (`POST /findSimilar`)
+9. **`exa_find_similar`** — more-like-this (`POST /findSimilar`)
    - Required: `url`; optional `numResults` (1–100), `category`,
      `excludeSourceDomain`, `includeDomains`, `excludeDomains`,
      `startPublishedDate` / `endPublishedDate`, `withText`, `withHighlights`
@@ -139,7 +148,7 @@ each (prefer `exa_search → exa_fetch` over `exa_agent` for speed/cost).
 5. "Research the state of solid-state batteries and cite sources" →
    `exa_agent` with an `outputSchema`.
 6. "Autocomplete a product query cheaply" → `exa_search` with `searchType=lite`,
-   `highlightsDynamic=true`, and a `userLocation`.
+   `withHighlights=true`, and a `userLocation`.
 
 ## Development
 
@@ -162,6 +171,11 @@ bun probe.mjs        # deeper: date-range search, category, contents extras,
   conservative 2000 req/hour budget; each tool response carries `apiMetrics`
   (requests in last hour, remaining, average latency, queue length) on
   `structuredContent` and `content[0]._meta`.
+- Every tool accepts `requestTimeout` (0.05–600 seconds per HTTP request).
+  The deadline includes reading the response body. An MCP cancellation
+  (`notifications/cancelled`) aborts the in-flight fetch.
+- A 429 returns `rate_limit` without replaying the request. When the provider
+  sends `Retry-After`, wait the indicated `retryAfterSeconds` before retrying.
 - Errors are returned as JSON `{ error, category }` with `isError: true`.
   The same bag (`error`, `category`, `apiMetrics`) is on `structuredContent`
   and `content[0]._meta` (`auth`, `plan`, `not_found`, `rate_limit`,
@@ -172,7 +186,8 @@ bun probe.mjs        # deeper: date-range search, category, contents extras,
   `maxAgeHours`) are checked before the wire call. `searchType` is an open
   string; `lite` plus a parameter outside its allowlist is a client-side
   `bad_request`. `company` and `people` reject date filters; `people` also
-  rejects `excludeDomains`. Dynamic highlights send
+  rejects `excludeDomains`. Use `withHighlights: true` for dynamic excerpts.
+  Only explicit legacy `highlightsDynamic` and `highlightsVerbosity` use
   `Exa-Beta: dynamic-highlights-2026-08-28`.
 - No credentials are ever printed.
 
